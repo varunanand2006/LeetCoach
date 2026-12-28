@@ -16,6 +16,9 @@ interface for code feedback, hints, and DSA guidance.
 - `extension/` — Chrome extension files
 - `backend/` — chat Lambda (`CodeUri`) and its tests
 - `payments/` — Stripe webhook Lambda (`CodeUri`) and its tests
+- `inference/` — SAM/CloudFormation template for the temporary GPU cluster, a **separate stack** from `template.yaml`
+- `engine/` — our own inference engine (PyTorch) with its own `uv` environment and README. Run its commands from inside `engine/`: `uv run pytest`, `uv run python -m engine.server`
+- `finetune/` — eval set, scorer and (later) training code for the local model
 - `scripts/` — dev-only tooling (`upload_problems.py` + the 20MB dataset)
 - `template.yaml` — SAM infrastructure definition
 - `docs/` — GitHub Pages site (landing page, privacy policy, demo video)
@@ -90,7 +93,7 @@ interface for code feedback, hints, and DSA guidance.
 - To re-vendor after a mermaid upgrade: `npm pack mermaid@11`, then walk the ESM graph from `mermaid.esm.min.mjs` following all static imports plus dynamic imports matching the four allowed types, and copy only the reachable files
 
 ## Backend
-- Single handler in lambda_function.py
+- Single handler in lambda_function.py; `inference.py` holds the cluster router
 - Receives: `{ mode, message, problem, code, language, history, hintLevel, submissionResult, userId, coachingMode, slug, wantsDiagram }`
   - `mode`: `"chat"` | `"hint"` | `"analyze"` | `"dsa"` | `"optimize"` | `"feedback"` | `"review"` | `"usage"`
   - `problem`: `{ difficulty, tags, description }` (name/number/slug intentionally omitted)
@@ -104,8 +107,9 @@ interface for code feedback, hints, and DSA guidance.
 - Returns: streamed plain text via chunked transfer encoding to Lambda Runtime API
 - Model routing: `HAIKU_MODES` (hint, dsa, feedback) → `us.anthropic.claude-haiku-4-5-20251001-v1:0`; everything else → `us.anthropic.claude-sonnet-4-6` (the `us.` prefix enables cross-region inference routing). Any request with `wantsDiagram` overrides to Sonnet. The set is declarative so moving a mode between models is a one-line change
 - **What stays on Sonnet, and why**: ordered by what a wrong answer costs the user. `analyze` asserts a bug exists and `optimize` asserts a Big-O — both are wrong-answer-visible. `review` emits a complete solution. `chat` is open-ended and drives the `get_solution` tool loop. `feedback` moved to Haiku because it's a subjective debrief with no correctness surface. **`optimize` is the next candidate** now that constraints are injected (the bound is derivable, not guessed) — try it before anything else on this list
-- Model IDs overridable via `HAIKU_MODEL_ID` / `SONNET_MODEL_ID` Lambda env vars — update these when Anthropic deprecates a version, no code change needed
-- Token budgets: hint 110, dsa 180, optimize 220, analyze 240, feedback 260, chat 320, review 750; `+300` when `wantsDiagram` (review included)
+- Model IDs overridable via `HAIKU_MODEL_ID` / `SONNET_MODEL_ID` Lambda env vars — update these when Anthropic deprecates a version, no code change needed. Haiku is set by the `HaikuModelId` template parameter
+- **Haiku 5.5 (`us.anthropic.claude-haiku-5-5`) is supported but not active**: on 2026-12-22 the account got `AccessDeniedException` and still did on 2026-12-23 with the agreement `AVAILABLE`. Its tokens-per-minute quotas are 0, so it needs an AWS Support case. Confirm one real call works, then set `HaikuModelId`. `_thinking_params` turns thinking off for it, since it thinks by default and that counts toward `max_tokens`
+- Token budgets: hint 200, dsa 400, optimize 300, analyze 320, feedback 420, chat 420, review 1100; `+350` when `wantsDiagram` (review included). hint/dsa/feedback have ~30% headroom because Haiku 5.5's tokenizer counts more tokens for the same text
 - **`max_tokens` is a truncation guard, not a cost lever** — output bills on tokens *generated*. Lowering it saves nothing and only clips replies mid-sentence; `RESPONSE_STYLE` and the per-mode line caps are what actually shorten output. The inverse holds too: raising `max_tokens` alone will not make replies longer. Prompts cap line counts explicitly (optimize 3 lines, feedback 4, analyze 3 bullets)
 - `RESPONSE_STYLE`: one shared voice block appended in `build_prompt_for_mode` to every mode **except review** — same rationale as `CODE_POLICY` being a single dict, brevity drifts the moment each builder owns a copy. Review is exempt because "lead with one thing and cut the rest" would gut a five-section retrospective. Costs ~140 input tokens per request; that is a net loss on `hint` alone (its ceiling only fell 18 tokens) and a win everywhere else — kept because filler openers are exactly what bloats a one-sentence hint
 - Per-mode prompts no longer repeat "no preamble" / "be confident" / "be concise" — `RESPONSE_STYLE` owns those. Re-adding them to a builder reintroduces the drift the block exists to prevent
@@ -164,6 +168,52 @@ interface for code feedback, hints, and DSA guidance.
   - learn → **DSA Tips** (`dsa`)
   - practice → **Optimize** (`optimize`) — Big-O time/space of the current code, the optimal bound, and the technique that closes the gap (without implementing it)
   - interview → **Feedback** (`feedback`) — in-character end-of-interview debrief covering approach, code quality, complexity, and the one thing to do differently
+
+## Prompt Layout
+- Every mode is ordered **rules → problem → code → last submission → one-line policy reminder**. vLLM's prefix cache only reuses an identical start, so anything per-request placed above a rule makes the rest uncacheable. `test_inference_routing.py` asserts this for all modes
+- `build_*_prompt` functions return rules only. `build_prompt_for_mode` adds the intro, shared blocks, `_build_context` and the reminder
+- `CODE_POLICY` used to be last because later instructions win. The user's code is last now, so `CODE_POLICY_REMINDER` restates the policy in one line beneath it. Review has neither
+- `COACHING_REMINDER` does the same for Practice and Interview style in hint/analyze/chat. **Don't drop it as redundant**: without it, Practice chat named the data structure in 3 of 6 sampled replies versus 0 of 6 before the reorder. Sample several replies per mode before changing prompt order again
+
+## Lost Exponents
+- Turning LeetCode's HTML into text drops `<sup>`, so 10^4 arrives as `104`. This hit the problems table (1,695 problems) **and** the description the panel reads with `innerText`, and the prompts tell the model to trust those bounds
+- `backend/exponents.py` repairs both when the prompt is built, so the table and `content.js` still hold the flattened text. Anything else that reads constraints must call it too
+- Constraint lines are matched loosely, prose strictly, because an example value of 105 can really mean 105
+
+## Hint Reveal Rules
+- `build_hint_prompt` has one instruction per coaching mode and level. Separate mode and level rules contradicted each other in Learn 1 and Practice 2 and 3
+- Only Learn levels 2 and 3 may name a data structure or algorithm. Practice never does: a higher level points more precisely at the user's code
+
+## Finetuning Eval (`finetune/`)
+- `problems.py` holds 60 held-out problems with our own solutions, two planted bugs each and slow versions. The dataset has almost no solution code
+- `build_cases.py` runs all of it and writes 620 cases. It fails if a solution is wrong or no test catches a bug. Rebuild after editing `problems.py`
+- **Never train on `finetune/data/held_out_slugs.json`** (the 60 plus close variants)
+- `run.py` builds prompts with the real `build_prompt_for_mode`. Paid Bedrock calls need `--yes`
+- Baselines: Haiku for hint, Sonnet for analyze. Trust the judge only at 45 of 50 agreement with hand labels
+
+## Finetuning Data (`finetune/`)
+- Order: `splits.py` picks problems, `sandbox/` checks generated code, `mutate.py` plants bugs, `dataset.py` plans cases, filters replies and writes training rows. The model-calling steps (writing solutions and replies) don't exist yet
+- **Never run generated code outside `sandbox.run_jobs`.** `runcode.py` only limits steps, it isolates nothing. The container has no network, no writable disk and sees three files
+- **No Claude output in training data or in filtering it**, including `finetune/results/`. Claude is for baselines and the eval judge only
+- Prompts are frozen in `data/prompt_lock.json`. If hint or analyze prompts change, `assemble()` refuses to run: revert, or run `dataset.py lock` and regenerate everything
+- Training filters are stricter than the eval on purpose
+- Coaching voice (chosen 2026-12-27, `VOICE` in `dataset.py`): state what is broken, ask about ideas still to be found; credit only when it narrows the search, never praise; correct code gets a verdict plus the reason; interviewer is neutral and probing
+
+## Inference Cluster (deployed 2026-12-23, GPUs off, not connected to production)
+- **Direction changed 2026-12-27**: LeetCoach will be served by a custom engine (Qwen3-4B, with Qwen3-0.6B for development) instead of vLLM, which stays only as a benchmark reference. The vLLM setup below is what is deployed today. Bedrock remains the fallback
+- `inference.try_stream()` returns an iterator only once the first token has arrived, otherwise `None`. **`None` always means nothing reached the user**, so Bedrock can answer. After the first token a failure raises and the prompt is refunded, never re-answered
+- Up or down is a cached `/health` probe (15s when up, 30s when down, per Lambda container). Scaling to zero makes the load balancer answer 503, so traffic moves to Bedrock with no flag change
+- `ClusterEnabled` also needs an https `ClusterUrl` and a `ClusterApiKey`. **Once enabled, add all of them to `samconfig.toml`**, or the next bare `sam deploy` resets them to off
+- Only `hint,dsa,feedback` go there (`ClusterModes`). Diagrams never do, and `chat` can't: it needs the `get_solution` tool loop
+- Time limits must fit inside the Lambda's 60s `Timeout`: 1s health, 8s silence, 40s total. Being killed skips the refund
+- Path: Lambda → CloudFront → private ALB → GPU instances on port 8000. CloudFront gives HTTPS without a domain and lets the Lambda stay outside the VPC, so no NAT gateway
+- **Turn GPUs on and off with the `GpuGroup` Auto Scaling group's desired capacity (0, 1 or 2).** Quota is 8 vCPUs, which is exactly two `g6.xlarge`. The ECS service is `DAEMON`, so each instance gets one vLLM. Startup took 7 minutes. A scheduled action sets it back to 0 at 2 AM Pacific
+- vLLM is pinned to v0.34.0: v0.35.0 needs CUDA 13.2, and the ECS GPU image's driver 580 only provides 13.0. Check the image's `NVIDIA_REQUIRE_CUDA` before upgrading
+- vLLM's API key only protects `/v1`, so the load balancer answers 404 to everything except `/health` and `/v1/*`. Don't open that up: `/invocations` runs the model without a key
+- The key is generated into Secrets Manager (`ApiKeySecretArn` output) and becomes the `ClusterApiKey` parameter
+- `inference/load_test.py` benchmarks whatever is running and saves JSON to `inference/results/`. It never starts or stops GPUs. `--layout code-first` is the old prompt order and the stack's `PrefixCaching` parameter toggles the cache, for the prefix caching experiment. Replies are forced to one length and every request's code is unique, so runs stay comparable. Results record the live GPU count and settings from AWS
+- **Known quality gap**: in the first live test, Qwen2.5-Coder-7B named the dictionary in a level 1 Practice hint, which Haiku 4.5 did in 0 of 8 samples. Fix that before connecting real users
+- **The $50 budget counts all AWS spend, net of credits.** While credits last, a forgotten GPU (~$0.85/hour) spends them without tripping the kill switch. After that it does trip, which cuts off Bedrock for paying users while the GPU keeps billing. The idle load balancer alone is ~$16/month, so delete the stack when it isn't in use
 
 ## Payments Feature Flag
 - **`PAYMENTS_ENABLED` is a server-side switch, never a shipped constant.** An extension constant would need a new Chrome Web Store package and review to change — days of latency on a business decision. As a Lambda env var it is one `sam deploy`
@@ -298,11 +348,20 @@ The 14-day window is a choice, not a requirement. The webhook already implements
 - `python backend/tests/test_usage_buckets.py` — 36 cases, two-balance charge/refund
 - `python backend/tests/test_checkout.py` — 34 cases, checkout session + the cross-package price contract
 - `python payments/tests/test_webhook.py` — 42 cases, signature verification, idempotency, refunds
-- All three fake DynamoDB and the Lambda runtime; no AWS credentials or network needed
+- `python backend/tests/test_inference_routing.py` — 107 cases, cluster routing, fallback, refunds and prompt layout, against a local fake vLLM server
+- `python inference/tests/test_load_test.py` — 30 cases, checks the load tester's numbers against a fake vLLM with known timings
+- `python backend/tests/test_exponents.py` — 45 cases, exponent repair and hint reveal rules
+- `python finetune/tests/test_eval.py` — 99 cases, eval cases, scoring rules and the runner against fakes
+- `python finetune/tests/test_dataset.py` — 78 cases, splits, input limits, bug maker, filters and assembly
+- `python finetune/tests/test_sandbox.py` — 24 cases, container isolation and verdicts. Needs Docker running
+- The first three fake DynamoDB and the Lambda runtime; no AWS credentials or network needed
 - **`node --check` silently false-passes on these `.js` files** (returns 0 even on deliberately broken syntax). Copy to `.mjs` first — that catches errors properly. Verified on Node v24.13.0
 
 ## Development Commands
 - Deploy backend: `sam build --use-container && sam deploy`
+- Validate templates: `sam validate --lint` and `sam validate --lint -t inference/template.yaml`
+- Deploy the cluster network: `aws cloudformation deploy --template-file inference/template.yaml --stack-name leetcoach-inference --capabilities CAPABILITY_IAM --region us-east-1 --no-verify-ssl` (not `sam deploy`: `samconfig.toml` targets the production stack)
+- Load test the cluster (a GPU must be running): `python inference/load_test.py --label baseline-1gpu --insecure`
 - Load extension: chrome://extensions → Developer Mode → Load Unpacked → `extension/`
 - After Lambda changes: `sam build --use-container && sam deploy`
 - After extension changes: refresh extension in chrome://extensions, reload LeetCode tab

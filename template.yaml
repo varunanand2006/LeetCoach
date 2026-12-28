@@ -27,6 +27,29 @@ Parameters:
     NoEcho: true
     Default: ""
     Description: "Stripe webhook signing secret (whsec_...). The only thing authenticating the webhook URL."
+  HaikuModelId:
+    Type: String
+    Default: "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    Description: "Bedrock model for hint/dsa/feedback. us.anthropic.claude-haiku-5-5 works too, once its model agreement is accepted on the account."
+  ClusterEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: "Sends ClusterModes to the vLLM cluster while it is healthy, with Bedrock as the fallback. Also requires ClusterUrl and ClusterApiKey."
+  ClusterUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(https://.+)?$"
+    Description: "ClusterUrl output of the inference stack (inference/template.yaml)."
+  ClusterApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: "The key vLLM is started with."
+  ClusterModes:
+    Type: String
+    Default: "hint,dsa,feedback"
+    Description: "Comma-separated modes the cluster may serve. chat and diagram requests always use Bedrock."
 
 Globals:
   Function:
@@ -148,13 +171,19 @@ Resources:
           PROBLEMS_TABLE_NAME: !Ref LeetcodeProblemsTable
           GOOGLE_CLIENT_ID: !Ref GoogleClientId
 
-          HAIKU_MODEL_ID: "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+          HAIKU_MODEL_ID: !Ref HaikuModelId
           SONNET_MODEL_ID: "us.anthropic.claude-sonnet-4-6"
 
           # Creates Checkout Sessions only. The webhook holds its own secret and
           # is what actually grants credits.
           STRIPE_SECRET_KEY: !Ref StripeSecretKey
           PAYMENTS_ENABLED: !Ref PaymentsEnabled
+
+          # Self-hosted inference. Off, or unhealthy, means Bedrock.
+          CLUSTER_ENABLED: !Ref ClusterEnabled
+          CLUSTER_URL: !Ref ClusterUrl
+          CLUSTER_API_KEY: !Ref ClusterApiKey
+          CLUSTER_MODES: !Ref ClusterModes
       FunctionUrlConfig:
         AuthType: NONE
         InvokeMode: RESPONSE_STREAM

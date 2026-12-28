@@ -1,0 +1,498 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: "LeetCoach inference cluster. Temporary and separate from the leetcoach stack, so deleting it only sends traffic back to Bedrock."
+
+# Lambda -> CloudFront (HTTPS) -> private load balancer -> vLLM on GPU instances.
+#
+# CloudFront is here for its free HTTPS hostname and its private route into the VPC.
+# The Lambda can then stay outside the VPC, where it still reaches Google and Stripe
+# without a NAT gateway.
+#
+# Starts with zero GPUs. While there are none, the load balancer answers 503 and the
+# Lambda uses Bedrock. Turn GPUs on and off by setting GpuGroup's desired capacity to
+# 0, 1 or 2; each one is a full vLLM replica. They bill ~$0.85/hour each while running.
+# The load balancer bills hourly even when idle (~$16/month), so delete this stack
+# whenever it isn't being used.
+
+Parameters:
+  CloudFrontPrefixListId:
+    Type: String
+    Default: pl-3b927c52
+    Description: "AWS-managed list com.amazonaws.global.cloudfront.origin-facing. This default is us-east-1's."
+  GpuImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/gpu/recommended/image_id
+  VllmImage:
+    Type: String
+    Default: vllm/vllm-openai:v0.34.0-x86_64
+    Description: "v0.35.0 needs CUDA 13.2. The GPU machine image has NVIDIA driver 580, which only provides 13.0."
+  ModelId:
+    Type: String
+    Default: Qwen/Qwen2.5-Coder-7B-Instruct
+  ModelRevision:
+    Type: String
+    Default: c03e6d358207e414f1eca0bb1891e29f1db0e242
+    Description: "Pinned Hugging Face commit, so benchmark runs stay comparable"
+  PrefixCaching:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: "Switch for the prefix caching experiment"
+
+Conditions:
+  PrefixCachingOn: !Equals [!Ref PrefixCaching, "true"]
+
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Network. Zones are pinned by ID because names map differently per account, and
+  # these three offer g6.xlarge and support CloudFront VPC origins (use1-az3 doesn't).
+  # ---------------------------------------------------------------------------
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
+
+  # CloudFront VPC origins require one on the VPC. GPU instances also pull images through it.
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  GpuRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  GpuInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref GpuRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # Load balancer subnets: no internet route.
+  LoadBalancerSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: use1-az1
+      CidrBlock: 10.20.1.0/24
+
+  LoadBalancerSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: use1-az2
+      CidrBlock: 10.20.2.0/24
+
+  LoadBalancerSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: use1-az4
+      CidrBlock: 10.20.3.0/24
+
+  # GPU subnets: public IPs for outbound downloads, which avoids paying for a NAT
+  # gateway. GpuSecurityGroup still blocks everything inbound except the load balancer.
+  GpuSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: use1-az1
+      CidrBlock: 10.20.11.0/24
+      MapPublicIpOnLaunch: true
+
+  GpuSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref GpuSubnetA
+      RouteTableId: !Ref GpuRouteTable
+
+  GpuSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: use1-az2
+      CidrBlock: 10.20.12.0/24
+      MapPublicIpOnLaunch: true
+
+  GpuSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref GpuSubnetB
+      RouteTableId: !Ref GpuRouteTable
+
+  GpuSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: use1-az4
+      CidrBlock: 10.20.13.0/24
+      MapPublicIpOnLaunch: true
+
+  GpuSubnetCRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref GpuSubnetC
+      RouteTableId: !Ref GpuRouteTable
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer - HTTP from CloudFront only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+
+  GpuSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: GPU instances - vLLM port from the load balancer only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+
+  # ---------------------------------------------------------------------------
+  # Private load balancer
+  # ---------------------------------------------------------------------------
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internal
+      Subnets:
+        - !Ref LoadBalancerSubnetA
+        - !Ref LoadBalancerSubnetB
+        - !Ref LoadBalancerSubnetC
+      SecurityGroups:
+        - !Ref LoadBalancerSecurityGroup
+
+  # ECS registers each vLLM task here.
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: instance
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        # Reply lengths vary a lot, so taking turns would pile up work on one GPU.
+        - Key: load_balancing.algorithm.type
+          Value: least_outstanding_requests
+        # Just over the Lambda's 60s limit, so replies finish when ECS replaces a task.
+        # Lowering GpuGroup's capacity terminates the instance and does cut them off.
+        - Key: deregistration_delay.timeout_seconds
+          Value: '65'
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '404'
+
+  # vLLM's API key only protects /v1. Other routes, /invocations included, would run
+  # the model for anyone who found the CloudFront URL.
+  AllowedPaths:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: [/health, /v1/*]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------------------
+  # GPUs and vLLM
+  # ---------------------------------------------------------------------------
+
+  ApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: vLLM API key. Also the ClusterApiKey parameter for the leetcoach stack.
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
+        # Shell access for debugging without opening SSH.
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LogsAndApiKey
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ApiKeySecret
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref GpuImageId
+        InstanceType: g6.xlarge
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref GpuSecurityGroup
+        # One hop keeps the instance's AWS credentials out of the container's reach.
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        # Extra throughput because startup unpacks a 10 GB image and reads 15 GB of weights.
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 100
+              VolumeType: gp3
+              Throughput: 500
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-gpu'
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            echo "ECS_CLUSTER=${Cluster}" >> /etc/ecs/ecs.config
+            echo "ECS_ENABLE_GPU_SUPPORT=true" >> /etc/ecs/ecs.config
+            mkdir -p /opt/models
+
+  # No DesiredCapacity here, so stack updates leave running GPUs alone.
+  GpuGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - GpuInternetRoute
+      - GpuSubnetARoutes
+      - GpuSubnetBRoutes
+      - GpuSubnetCRoutes
+    Properties:
+      MinSize: '0'
+      MaxSize: '2'
+      VPCZoneIdentifier:
+        - !Ref GpuSubnetA
+        - !Ref GpuSubnetB
+        - !Ref GpuSubnetC
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+
+  # Safety net for a forgotten GPU: the budget kill switch only cuts off Bedrock.
+  NightlyShutdown:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref GpuGroup
+      MinSize: 0
+      DesiredCapacity: 0
+      Recurrence: '0 2 * * *'
+      TimeZone: America/Los_Angeles
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-vllm'
+      RequiresCompatibilities: [EC2]
+      NetworkMode: bridge
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      Volumes:
+        - Name: models
+          Host:
+            SourcePath: /opt/models
+      ContainerDefinitions:
+        - Name: vllm
+          Image: !Ref VllmImage
+          MemoryReservation: 8192
+          ResourceRequirements:
+            - Type: GPU
+              Value: '1'
+          LinuxParameters:
+            SharedMemorySize: 2048
+          PortMappings:
+            - ContainerPort: 8000
+              HostPort: 8000
+          MountPoints:
+            - SourceVolume: models
+              ContainerPath: /models
+          Environment:
+            - Name: HF_HOME
+              Value: /models
+          Secrets:
+            - Name: VLLM_API_KEY
+              ValueFrom: !Ref ApiKeySecret
+          Command:
+            - !Ref ModelId
+            - --revision
+            - !Ref ModelRevision
+            - --served-model-name
+            - leetcoach
+            - --max-model-len
+            - '16384'
+            - --gpu-memory-utilization
+            - '0.9'
+            # Reports cached tokens per reply, which the caching experiment needs.
+            - --enable-prompt-tokens-details
+            - !If [PrefixCachingOn, --enable-prefix-caching, --no-enable-prefix-caching]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: vllm
+
+  # DAEMON runs exactly one vLLM per instance, so GpuGroup's capacity is the only dial.
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: AllowedPaths
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: EC2
+      SchedulingStrategy: DAEMON
+      # Loading the model takes minutes. Without this, ECS would kill it as unhealthy.
+      HealthCheckGracePeriodSeconds: 1800
+      # Two copies can't share one GPU, so the old task stops before the new one starts.
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+      LoadBalancers:
+        - ContainerName: vllm
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------------------
+  # CloudFront
+  # ---------------------------------------------------------------------------
+
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    DependsOn:
+      - InternetGatewayAttachment
+      - Listener
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub '${AWS::StackName}-load-balancer'
+        Arn: !Ref LoadBalancer
+        HTTPPort: 80
+        # Plain HTTP only on the private hop inside AWS. Viewers must use HTTPS.
+        OriginProtocolPolicy: http-only
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: LeetCoach inference cluster
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: load-balancer
+            DomainName: !GetAtt LoadBalancer.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+              OriginReadTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: load-balancer
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          # Compression can buffer a token stream.
+          Compress: false
+          # Managed-CachingDisabled. This is HTTP caching, unrelated to vLLM's prefix cache.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          # Managed-AllViewerExceptHostHeader. Forwards Authorization, which vLLM checks.
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        # CloudFront caches errors for 10s by default, which would hide a recovered cluster.
+        CustomErrorResponses:
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 504
+            ErrorCachingMinTTL: 0
+
+Outputs:
+  ClusterUrl:
+    Description: "ClusterUrl parameter for the leetcoach stack"
+    Value: !Sub 'https://${Distribution.DomainName}'
+  GpuGroupName:
+    Description: "Auto Scaling group. Set its desired capacity to turn GPUs on or off."
+    Value: !Ref GpuGroup
+  ApiKeySecretArn:
+    Description: "Holds the ClusterApiKey parameter for the leetcoach stack"
+    Value: !Ref ApiKeySecret
+  LogGroupName:
+    Value: !Ref LogGroup
+  EcsClusterName:
+    Value: !Ref Cluster

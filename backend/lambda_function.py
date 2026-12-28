@@ -7,6 +7,9 @@ import datetime
 import boto3
 from botocore.exceptions import ClientError
 
+from exponents import restore_constraint, restore_description
+import inference
+
 bedrock = boto3.client('bedrock-runtime', region_name='us-east-1')
 dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
 
@@ -256,6 +259,12 @@ def _stream_to_runtime(invoke_id, chunks):
     _streaming_done.add(invoke_id)
 
 
+def _thinking_params(model_id):
+    """Haiku 5.5 thinks by default and thinking counts toward max_tokens, so a
+    200-token hint could be spent before any text. Haiku 4.5 doesn't think unasked."""
+    return {'thinking': {'type': 'disabled'}} if 'claude-haiku-5' in model_id else {}
+
+
 def _bedrock_text_chunks(stream):
     """Yield text deltas from a Bedrock invoke_model_with_response_stream response."""
     for event in stream:
@@ -481,6 +490,25 @@ CODE_POLICY = {
     ),
 }
 
+# One line, repeated after the user's code. CODE_POLICY itself sits up in the shared rules
+# so it can be cached; this keeps a version of it in last position, where it binds hardest.
+CODE_POLICY_REMINDER = {
+    'learn': "\nReminder: follow the format above, and never write a complete or runnable solution.\n",
+    'practice': "\nReminder: follow the format above. Default to no code, and never a full solution.\n",
+    'interview': "\nReminder: follow the format above. Write no code at all, words only.\n",
+}
+
+# The coaching mode needs the same treatment. With only the code policy restated, Practice
+# chat named the data structure in half of sampled replies, where the old order never did.
+COACHING_REMINDER_MODES = {'hint', 'analyze', 'chat'}
+COACHING_REMINDER = {
+    'practice': (
+        "\nReminder: PRACTICE mode. Smallest useful nudge, and don't name the algorithm or data "
+        "structure that solves it, even if they ask for the solution.\n"
+    ),
+    'interview': "\nReminder: INTERVIEW mode. Stay in character and raise every point as a question.\n",
+}
+
 # Caps on injected problem-table content — the table is ours, but a single
 # malformed row shouldn't be able to blow out the input token budget.
 MAX_REFERENCE_HINTS = 3
@@ -533,7 +561,7 @@ def format_constraints(details):
     rows = _string_rows(details.get('constraints'), MAX_CONSTRAINT_LINES, MAX_CONSTRAINT_CHARS)
     if not rows:
         return ''
-    body = '\n'.join(f"- {r}" for r in rows)
+    body = '\n'.join(f"- {restore_constraint(r)}" for r in rows)
     return f"\nProblem constraints (authoritative — do not guess input sizes):\n{body}\n"
 
 
@@ -597,18 +625,20 @@ def build_prompt_for_mode(mode, body):
     # max_tokens is a truncation guard, NOT a cost lever — output bills on tokens
     # generated. RESPONSE_STYLE and the per-mode line caps are what shorten replies;
     # these ceilings just sit far enough above the intended length to never clip one.
+    # hint/dsa/feedback carry ~30% extra because Haiku 5.5's tokenizer counts more tokens
+    # for the same text than Haiku 4.5 did.
     if mode == 'hint':
-        prompt, max_tokens = build_hint_prompt(body), 150
+        prompt, max_tokens = build_hint_prompt(body), 200
     elif mode == 'analyze':
         prompt, max_tokens = build_analyze_prompt(body), 320
     elif mode == 'dsa':
         # The widest bump of the set: dsa now lists 2-3 ranked approaches where it
         # used to name one, so it's the one mode whose intended output got longer.
-        prompt, max_tokens = build_dsa_prompt(body), 300
+        prompt, max_tokens = build_dsa_prompt(body), 400
     elif mode == 'optimize':
         prompt, max_tokens = build_optimize_prompt(body), 300
     elif mode == 'feedback':
-        prompt, max_tokens = build_feedback_prompt(body), 320
+        prompt, max_tokens = build_feedback_prompt(body), 420
     elif mode == 'review':
         # Falls through to the diagram augmentation below like every other mode.
         # Previously the instruction was inlined here and the augmentation skipped,
@@ -618,85 +648,106 @@ def build_prompt_for_mode(mode, body):
     else:
         prompt, max_tokens = build_chat_prompt(body), 420  # 'chat' or unknown
 
-    # Review is exempt: it's a deliberate long-form retrospective, and "lead with one
-    # thing and drop the rest" would gut a report that's meant to have five sections.
+    # Order is rules -> problem -> code, so requests in the same mode share an identical
+    # prefix the cluster's prefix cache can reuse. Anything per-request must stay below
+    # every rule: one early difference makes the rest of the prompt uncacheable.
     #
-    # CODE_POLICY is appended here rather than inside each builder so it lands *last*,
-    # ahead of only the diagram block. It used to sit near the top of every prompt, above
-    # format specs that contradicted it — analyze's "use ```lang fences for any code" came
-    # after interview's "write no code at all", and the later line wins. feedback pins to
-    # interview whatever coachingMode says: it IS the interview debrief, which is what its
-    # builder hardcoded before this moved.
+    # Review is exempt from the shared blocks: it's a deliberate long-form retrospective, and
+    # "lead with one thing and drop the rest" would gut a report meant to have five sections.
+    #
+    # CODE_POLICY follows the mode's own format spec because the later instruction wins, and
+    # analyze's "use ```lang fences for any code" would otherwise override interview's "write
+    # no code at all". feedback pins to interview whatever coachingMode says: it IS the
+    # interview debrief.
+    policy_mode = 'interview' if mode == 'feedback' else body.get('coachingMode', 'learn')
+    if policy_mode not in CODE_POLICY:
+        policy_mode = 'learn'
     if mode != 'review':
-        policy_mode = 'interview' if mode == 'feedback' else body.get('coachingMode', 'learn')
-        prompt += RESPONSE_STYLE + '\n' + CODE_POLICY.get(policy_mode, CODE_POLICY['learn']) + '\n'
+        prompt += RESPONSE_STYLE + '\n' + CODE_POLICY[policy_mode] + '\n'
 
     if body.get('wantsDiagram'):
         prompt = append_diagram_instruction(prompt, body.get('coachingMode', 'learn'))
         max_tokens += DIAGRAM_TOKEN_BONUS
 
+    details = body.get('problemContext')
+    reference = (
+        format_reference_hints(details, body.get('hintLevel', 1)) if mode == 'hint'
+        else format_constraints(details)
+    )
+    prompt = PROMPT_INTRO + prompt + _build_context(body, reference)
+
+    # The policy used to be the last thing the model read. The user's code is now, so
+    # restate it in one line underneath.
+    if mode in COACHING_REMINDER_MODES:
+        prompt += COACHING_REMINDER.get(policy_mode, '')
+    if mode != 'review':
+        prompt += CODE_POLICY_REMINDER[policy_mode]
+
     return prompt, max_tokens
 
 
-def _build_preamble(body):
+PROMPT_INTRO = (
+    "You are LeetCoach, an AI coding coach embedded in LeetCode. Your instructions come first; the "
+    "problem and the user's current code follow them.\n\n"
+    "To point at a line of the user's code, quote it verbatim rather than numbering it — a quote "
+    "either matches their editor or visibly doesn't, where a counted line number can be wrong in a "
+    "way the user only discovers by going and looking.\n"
+)
+
+
+def _build_context(body, reference=''):
+    """The per-request half of the prompt, ordered most to least stable: the
+    problem (shared by everyone on it), then the code, then the last submission."""
     problem = body.get('problem', {})
-    code = body.get('code', '')
-    language = body.get('language', 'Python')
-    submission_snippet = format_submission_result(body.get('submissionResult'))
-    preamble = (
-        f"You are LeetCoach, an AI coding coach embedded in LeetCode.\n\n"
-        f"Current problem:\n"
+    return (
+        f"\n---\nCurrent problem:\n"
         f"- Difficulty: {problem.get('difficulty', 'Unknown')}\n"
         f"- Tags: {', '.join(problem.get('tags', []))}\n"
-        f"- Description: {problem.get('description', '')}\n\n"
-        f"User's current code ({language}). To point at a line, quote it verbatim rather than "
-        f"numbering it — a quote either matches their editor or visibly doesn't, where a counted "
-        f"line number can be wrong in a way the user only discovers by going and looking.\n"
-        f"```\n{code}\n```\n"
-        f"{submission_snippet}"
+        f"- Description: {restore_description(problem.get('description', ''))}\n"
+        f"{reference}"
+        f"\nUser's current code ({body.get('language', 'Python')}):\n"
+        f"```\n{body.get('code', '')}\n```\n"
+        f"{format_submission_result(body.get('submissionResult'))}"
     )
-    return preamble, language
 
 
 def build_hint_prompt(body):
     hint_level = body.get('hintLevel', 1)
-    preamble, language = _build_preamble(body)
+    language = body.get('language', 'Python')
 
+    # What a hint may reveal depends on both the coaching mode and the level, so each pair
+    # gets one instruction. Separate rules for each used to contradict one another: Learn
+    # level 1 said to name the data structure and not to, and so did Practice levels 2 and 3.
+    #
+    # Every level is one sentence. A level-3 hint is more specific, not longer.
     coaching_mode = body.get('coachingMode', 'learn')
     if coaching_mode == 'learn':
-        coaching_rule = (
-            "Coaching mode: LEARN. Name the data structure or algorithm and explain in one clause why it fits."
-        )
+        coaching_rule = "Coaching mode: LEARN. Teach the idea, and say in one clause why it fits."
+        level_instructions = {
+            1: "Nudge toward a property the solution needs. Don't name any data structure or algorithm yet.",
+            2: "Name the data structure or algorithm category. No implementation details.",
+            3: "Name the exact structure and what to store in it. No code.",
+        }
     elif coaching_mode == 'interview':
         coaching_rule = (
-            "Coaching mode: INTERVIEW. Don't hint — make them explain their logic or an edge case, "
-            "professional and slightly critical."
+            "Coaching mode: INTERVIEW. Don't hint — make them explain their logic or an edge case. "
+            "Neutral and probing: never reveal whether they are right."
         )
+        level_instructions = {3: "Ask one question about their approach instead of hinting."}
     else:
         coaching_rule = (
-            "Coaching mode: PRACTICE. Minimal directional nudge only — no data structure names, no explanations."
+            "Coaching mode: PRACTICE. Minimal directional nudge only. Never name a data structure or "
+            "algorithm, at any level — a higher level points more precisely at their code instead."
         )
-
-    # Every level is one sentence — the levels change how much is revealed, not how
-    # much is written. A level-3 hint is more specific, not longer.
-    level_instructions = {
-        1: "Nudge toward a property the solution needs — no data structure or algorithm names.",
-        2: "Name the data structure or algorithm category. No implementation details.",
-        3: "Name the exact structure and what to store in it. No code.",
-    }
+        level_instructions = {
+            1: "Nudge toward a property the solution needs.",
+            2: "Point at the exact line, variable or missing step they should rethink.",
+            3: "Point at the exact line, variable or missing step, and say what it has to achieve.",
+        }
 
     instruction = level_instructions.get(hint_level, level_instructions[3])
-    if coaching_mode == 'interview':
-        instruction = "Ask one question about their approach instead of hinting."
 
-    reference = format_reference_hints(body.get('problemContext'), hint_level)
-
-    return preamble + reference + f"""
-Hint level {hint_level}/3
-{coaching_rule}
-
-Your task: {instruction}
-
+    return f"""
 Rules:
 - ONE sentence. Not two, at any level — under 25 words.
 - Hint at THEIR code, not the problem in the abstract. Read what they've written, find the specific
@@ -705,11 +756,16 @@ Rules:
 - Never reveal the complete algorithm.
 - Small nudge if they're close, a bigger one if they're stuck.
 - Use {language} naming conventions for any data structure references.
+
+Hint level {hint_level}/3
+{coaching_rule}
+
+Your task: {instruction}
 """
 
 
 def build_analyze_prompt(body):
-    preamble, language = _build_preamble(body)
+    language = body.get('language', 'Python')
 
     coaching_mode = body.get('coachingMode', 'learn')
     if coaching_mode == 'learn':
@@ -733,7 +789,7 @@ def build_analyze_prompt(body):
         "to consider', or 'potentially'. If you aren't sure it's a real bug, leave it out."
     )
 
-    return preamble + format_constraints(body.get('problemContext')) + f"""
+    return f"""
 {coaching_rule}
 
 Max 3 bullets, one line of 20 words or fewer each. Skip any section with no issue — three is a
@@ -750,9 +806,9 @@ def build_dsa_prompt(body):
     """Pattern suggestions. The third button only exposes this in Learn mode, so the
     per-coaching-mode variants were unreachable and are gone. CODE_POLICY still applies —
     build_prompt_for_mode appends it, keyed off coachingMode."""
-    preamble, language = _build_preamble(body)
+    language = body.get('language', 'Python')
 
-    return preamble + f"""
+    return f"""
 Name the approach that solves this. If more than one is genuinely viable, list the top 2-3 ordered
 easiest to hardest to implement — otherwise give one and stop; padding to three is worse than one.
 
@@ -766,9 +822,9 @@ and for a harder option what it buys over the one above it. Bold pattern and str
 
 def build_optimize_prompt(body):
     """Efficiency review — the third button in Practice mode."""
-    preamble, language = _build_preamble(body)
+    language = body.get('language', 'Python')
 
-    return preamble + format_constraints(body.get('problemContext')) + f"""
+    return f"""
 Review the efficiency of the user's current code. 3 lines max, 20 words or fewer each:
 - **Now:** Big-O time and space as written, plus what drives each.
 - **Best:** the optimal time and space for this problem.
@@ -787,9 +843,7 @@ Use {language} naming conventions.
 
 def build_feedback_prompt(body):
     """End-of-interview debrief — the third button in Interview mode."""
-    preamble, _language = _build_preamble(body)
-
-    return preamble + format_constraints(body.get('problemContext')) + f"""
+    return f"""
 You are a senior engineer delivering end-of-interview feedback. Address the candidate directly and
 stay in character — the debrief a real interviewer gives, not a code review document.
 
@@ -808,10 +862,10 @@ Be honest and specific — vague praise is useless.
 def build_review_prompt(body):
     """Full session retrospective. Deliberately exempt from CODE_POLICY — the user
     generates this when they're done, so withholding the solution defeats the point."""
-    preamble, language = _build_preamble(body)
+    language = body.get('language', 'Python')
 
-    return preamble + format_constraints(body.get('problemContext')) + f"""
-You are writing an end-of-session review report for the problem above. The conversation history is
+    return f"""
+You are writing an end-of-session review report for the problem below. The conversation history is
 the user's full session — read it as evidence of how they actually worked, not just what they asked.
 
 This report is a RETROSPECTIVE. Unlike every other mode you may show the complete optimal solution —
@@ -852,7 +906,7 @@ Write to the user as "you". Be specific and useful over kind.
 
 
 def build_chat_prompt(body):
-    preamble, language = _build_preamble(body)
+    language = body.get('language', 'Python')
 
     coaching_mode = body.get('coachingMode', 'learn')
     if coaching_mode == 'learn':
@@ -871,7 +925,7 @@ def build_chat_prompt(body):
             "Coaching mode: PRACTICE. Minimal nudge only — no concept explanations. If they ask something they should know, ask a probing question back. Max 1-2 sentences."
         )
 
-    return preamble + f"""
+    return f"""
 {coaching_rule}
 
 Rules:
@@ -1255,6 +1309,14 @@ def handler(event, context):
                     _chat_tool_chunks(messages, system_prompt, max_tokens, model_id, body.get('slug'))
                 )
             else:
+                # None means nothing has reached the user yet, so Bedrock can take over.
+                cluster_chunks = (
+                    None if wants_diagram
+                    else inference.try_stream(mode, system_prompt, messages, max_tokens)
+                )
+                if cluster_chunks is not None:
+                    _stream_to_runtime(context.aws_request_id, cluster_chunks)
+                    return
                 response = bedrock.invoke_model_with_response_stream(
                     modelId=model_id,
                     body=json.dumps({
@@ -1262,6 +1324,7 @@ def handler(event, context):
                         'max_tokens': max_tokens,
                         'system': system_prompt,
                         'messages': messages,
+                        **_thinking_params(model_id),
                     })
                 )
                 _stream_to_runtime(context.aws_request_id, _bedrock_text_chunks(response['body']))
