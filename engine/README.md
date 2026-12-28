@@ -29,7 +29,7 @@ uv run python -m engine.server                      # serve it at http://127.0.0
 | `engine/model.py` | Qwen3's forward pass |
 | `engine/engine.py` | The loop: runs every active request one token at a time |
 | `engine/scheduler.py` | Decides who runs, who waits, and who holds which memory |
-| `engine/decode.py` | Records the one-token step on the GPU and replays it |
+| `engine/decode.py` | Optional: records the one-token step on the GPU and replays it |
 | `engine/cache.py` | The KV cache, split into 16-token blocks that requests can share |
 | `engine/sampling.py` | Picks each next token, using temperature and top-p |
 | `engine/worker.py` | Runs the engine on its own thread and passes tokens to the server |
@@ -55,9 +55,31 @@ Qwen3-4B on one NVIDIA L4 (g6.xlarge), 2026-12-27, with synthetic LeetCoach traf
 
 **Throughput** peaks at about 210 tokens per second. One request alone gets a token every 41 ms.
 
-**The GPU read 25-45% busy.** That includes idle gaps between requests, so the true share under load
-is higher, but it pointed at the engine's own overhead. These numbers are from before the changes in
-"Cutting overhead" below, which haven't run on a GPU yet.
+Those numbers are from before the overhead work below.
+
+**Cutting overhead**, 2026-12-28, from `benchmarks/overhead.py` on the GPU machine itself. Prompts
+arrive together and share cached rules, and each has 150-300 new tokens:
+
+| At once | First token, median | First token, last | Per token |
+|---|---|---|---|
+| 1 | 63 -> 57 ms | 63 -> 57 ms | 41.8 -> 37.2 ms |
+| 4 | 274 -> 166 ms | 274 -> 223 ms | 44.2 -> 40.6 ms |
+| 8 | 541 -> 256 ms | 541 -> 441 ms | 48.7 -> 45.2 ms |
+| 16 | 612 -> 474 ms | 1087 -> 902 ms | 57.3 -> 53.9 ms |
+
+- Most of the first-token gain comes from sending tokens after every forward pass.
+- Reading new prompts in groups of up to 512 tokens is about 10% faster than one at a time. Larger
+  groups make the median worse and barely help the last.
+- **Recording the token step didn't pay off.** With 1 request it takes 36.2 ms per token instead of
+  37.2, but with 16 it takes 64.3 instead of 53.9. The padding it needs is one cause; the rest is
+  unexplained. It is off by default (`--record`).
+- Peak throughput through the server didn't change: 208 tokens per second against 211. That run had
+  recording on, so it understates the current default.
+
+**The limit now is the GPU's memory speed.** Of about 35 ms of GPU work per token step with one request,
+32 ms is matrix multiplications, which mostly wait for 8 GB of weights to be read. With 16 requests it
+is about 36 of 50 ms, plus 6 ms to copy the KV cache's blocks together. Going much faster means
+smaller weights (quantization), or getting several tokens from each pass (speculative decoding).
 
 **Startup** takes about 5 minutes from no machine. Memory use is 17 of 23 GB.
 
@@ -107,20 +129,6 @@ raise the reuse, and longer code would lower it.
 | 1 (no batching) | 8.8 | 10.6 s | 19.8 s |
 | 4 | 17.4 | 5.2 s | 8.0 s |
 | 8 | 20.8 | 5.1 s | 5.1 s |
-
-**Cutting overhead**, old code against new:
-
-| | Before | After |
-|---|---|---|
-| Operations per token step, 8 requests, 36 layers | 3,246 | 1,768 |
-| CPU time for that step, with almost no math in it | 15.5 ms | 13.9-14.9 ms |
-| Eight prompts at once, median first token (two rounds) | 10.1 s, 13.4 s | 5.0 s, 5.6 s |
-| The same, last first token | 10.1 s, 13.4 s | 9.6 s, 10.5 s |
-
-The first-token gain comes from sending tokens after every forward pass. Reading prompts in small
-groups showed no clear gain over one at a time on this CPU, so the group size (`--group-tokens`)
-still has to be tuned on a GPU. Recording the token step only happens on a GPU, so its gain is
-unmeasured. `--no-recording` turns it off for comparison.
 
 ## How a step works
 
@@ -179,8 +187,12 @@ and a CodeBuild project that builds `engine/Dockerfile` from GitHub. It starts w
 ```
 aws cloudformation deploy --template-file inference/template.yaml --stack-name leetcoach-inference --capabilities CAPABILITY_IAM
 aws codebuild start-build --project-name <EngineBuildName output>
+aws ecs update-service --cluster <EcsClusterName output> --service <service name> --force-new-deployment
 aws autoscaling set-desired-capacity --auto-scaling-group-name <GpuGroupName output> --desired-capacity 1
 ```
+
+**Don't skip `update-service` after a build.** ECS remembers which image `latest` meant at the last
+deployment, so without it new machines quietly run the old engine.
 
 A GPU costs about $0.85 an hour until the desired capacity is back at 0.
 
@@ -207,8 +219,9 @@ python inference/local_check.py --image leetcoach-engine
 5. ~~Connect LeetCoach, with Bedrock as the fallback~~ (works locally, switched off in production)
 6. Scheduler that favors requests with the least uncached text, with a waiting limit
 7. ~~Run on the GPU~~ (done)
-8. ~~Cut the engine's overhead~~ (written and tested on a CPU, not yet confirmed on a GPU)
-9. **Confirm that on the GPU and compare with vLLM** (next)
+8. ~~Cut the engine's overhead~~ (done, first tokens up to twice as fast)
+9. **Compare with vLLM on the same GPU** (next)
+10. Smaller weights through quantization, since reading them is now the limit
 
 Later: early prefill when the side panel opens, and fine-tuning.
 

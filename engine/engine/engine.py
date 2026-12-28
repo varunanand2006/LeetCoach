@@ -14,15 +14,14 @@ class Engine:
     """
 
     def __init__(self, model, cache_tokens, max_batch=16, max_prefill_tokens=2048, prefix_cache=True,
-                 record_decode=None, max_group_tokens=512):
+                 record_decode=False, max_group_tokens=512):
         weight = model.embed_tokens.weight
         self.model, self.device = model, weight.device
         self.pool = BlockPool(model.config, blocks_for(cache_tokens), weight.dtype, weight.device)
         self.random = torch.Generator(weight.device)
         self.random.seed()
         self.scheduler = Scheduler(self.pool, max_batch, max_prefill_tokens, prefix_cache, max_group_tokens)
-        if record_decode is None:  # by default, wherever it helps
-            record_decode = self.device.type == "cuda"
+        # Off by default: on an L4 it saves 1 ms per token for one request but costs 10 ms at 16.
         self.decode = RecordedDecode(model, self.pool, max_batch) if record_decode else None
 
     def submit(self, prompt_ids, max_new_tokens, stop_ids=(), shared_length=0, owner=None,

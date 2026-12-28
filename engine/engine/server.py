@@ -228,7 +228,7 @@ def main():
     parser.add_argument("--max-waiting", type=int, default=32, help="requests queued before refusing more")
     parser.add_argument("--no-prefix-cache", action="store_true", help="recompute every prompt, for benchmarks")
     parser.add_argument("--group-tokens", type=int, default=512, help="new prompt tokens to read in one pass")
-    parser.add_argument("--no-recording", action="store_true", help="launch GPU operations one by one, for benchmarks")
+    parser.add_argument("--record", action="store_true", help="replay the token step as a CUDA graph")
     parser.add_argument("--pin", help="JSON list of system prompt beginnings to keep cached forever")
     args = parser.parse_args()
     key = os.environ.get("ENGINE_API_KEY", "")
@@ -242,7 +242,7 @@ def main():
     tokenizer = Tokenizer(folder)
     model = load_model(folder, getattr(torch, args.dtype), args.device)
     engine = Engine(model, args.cache_tokens, max_batch=args.max_batch, prefix_cache=not args.no_prefix_cache,
-                    record_decode=False if args.no_recording else None,
+                    record_decode=args.record,
                     max_group_tokens=args.group_tokens)
     if args.pin and not args.no_prefix_cache:
         with open(args.pin, encoding="utf-8") as f:
