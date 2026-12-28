@@ -4,6 +4,7 @@ import re
 import http.client
 import urllib.parse
 import datetime
+import time
 import boto3
 from botocore.exceptions import ClientError
 
@@ -221,11 +222,13 @@ _streaming_done = set()
 _orig_rc_post = _rc.post_invocation_result
 
 
-def _guarded_post(invoke_id, result_data, content_type):
+# Accepts whatever else AWS passes. A runtime update added an argument, and the mismatch crashed
+# the process after every reply, so no request ever found a warm one. See tests/runtime_check.py.
+def _guarded_post(invoke_id, *args, **kwargs):
     if invoke_id in _streaming_done:
         _streaming_done.discard(invoke_id)
         return None
-    return _orig_rc_post(invoke_id, result_data, content_type)
+    return _orig_rc_post(invoke_id, *args, **kwargs)
 
 
 _rc.post_invocation_result = _guarded_post
@@ -254,6 +257,27 @@ def _stream_to_runtime(invoke_id, chunks):
     conn.send(b'0\r\n\r\n')
     conn.getresponse().read()
     _streaming_done.add(invoke_id)
+
+
+class _Steps:
+    """Times what happens before the first word, and logs it once as `steps mode=hint auth=41 ...`."""
+
+    def __init__(self):
+        self._last, self._took = time.perf_counter(), []
+
+    def done(self, name):
+        now = time.perf_counter()
+        self._took.append((name, now - self._last))
+        self._last = now
+
+    def until_first(self, mode, chunks):
+        for i, chunk in enumerate(chunks):
+            if i == 0:
+                self.done('model')
+                total = sum(seconds for _, seconds in self._took)
+                print(f"steps mode={mode} " + ' '.join(f'{n}={s * 1000:.0f}' for n, s in self._took)
+                      + f' total={total * 1000:.0f}')
+            yield chunk
 
 
 def _bedrock_text_chunks(stream):
@@ -1086,6 +1110,7 @@ def _origin_allowed(headers):
 
 
 def handler(event, context):
+    steps = _Steps()
     try:
         headers = event.get('headers') or {}
 
@@ -1134,6 +1159,7 @@ def handler(event, context):
             })]))
             return
 
+        steps.done('auth')
         body = json.loads(event.get('body', '{}'))
         mode = body.get('mode', 'chat')
 
@@ -1233,6 +1259,7 @@ def handler(event, context):
             })]))
             return
 
+        steps.done('usage')
         # Curated hints and constraints from the problems table. Fetched after the
         # usage check so a rejected request never pays for the read.
         if mode in PROBLEM_CONTEXT_MODES:
@@ -1240,6 +1267,7 @@ def handler(event, context):
 
         system_prompt, max_tokens = build_prompt_for_mode(mode, body)
         messages = build_messages(body)
+        steps.done('context')
 
         # Mermaid syntax is unforgiving and a parse error wastes a paid request,
         # so diagram requests always go to the stronger model.
@@ -1252,7 +1280,8 @@ def handler(event, context):
             if mode == 'chat':
                 _stream_to_runtime(
                     context.aws_request_id,
-                    _chat_tool_chunks(messages, system_prompt, max_tokens, model_id, body.get('slug'))
+                    steps.until_first(mode, _chat_tool_chunks(
+                        messages, system_prompt, max_tokens, model_id, body.get('slug')))
                 )
             else:
                 response = bedrock.invoke_model_with_response_stream(
@@ -1264,7 +1293,8 @@ def handler(event, context):
                         'messages': messages,
                     })
                 )
-                _stream_to_runtime(context.aws_request_id, _bedrock_text_chunks(response['body']))
+                _stream_to_runtime(context.aws_request_id,
+                                   steps.until_first(mode, _bedrock_text_chunks(response['body'])))
         except Exception:
             refund_usage(user_id, cost, charged_bucket)
             raise
