@@ -195,7 +195,8 @@ def test_random_shared_traffic(ours, seed):
     """Few rules, few problems, several users, too little memory. Every reply checked."""
     rng = random.Random(seed)
     engine = Engine(ours, cache_tokens=rng.choice([20, 28, 60]) * BLOCK_SIZE, max_batch=rng.choice([2, 5, 16]),
-                    max_prefill_tokens=rng.choice([1, 64, 2048]))
+                    max_prefill_tokens=rng.choice([1, 64, 2048]), record_decode=seed % 2 == 1,
+                    max_group_tokens=rng.choice([1, 100, 2048]))
     rules = [tokens(i, 35) for i in range(2)]
     problems = [tokens(10 + i, 20) for i in range(3)]
     engine.pin(rules[0])

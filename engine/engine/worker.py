@@ -73,12 +73,15 @@ class Worker:
     def _run(self):
         try:
             while self._read_inbox():
-                for request, token in self.engine.step():
-                    reply = self._active[request]
-                    if len(request.output) == 1:
-                        self._on_first_token(time.perf_counter() - reply.started)
-                    reply._send(token)
-                self._close_finished()
+                # Send tokens after every forward pass instead of at the end of the step, which
+                # can go on to read several other people's prompts.
+                for produced in self.engine.advance():
+                    for request, token in produced:
+                        reply = self._active[request]
+                        if len(request.output) == 1:
+                            self._on_first_token(time.perf_counter() - reply.started)
+                        reply._send(token)
+                    self._close_finished()
                 self._on_step()
         except Exception as error:
             self._fail(error)

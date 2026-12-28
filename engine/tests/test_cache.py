@@ -35,7 +35,7 @@ def test_cached_logits_match(ours, chunks):
     blocks = [[6, 1, 3], [0, 7, 2]]  # scattered and out of order
     done, scores = 0, []
     for piece in ids.split(chunks, dim=1):
-        scores.append(ours(piece, BatchView(pool, blocks, [done, done], piece.shape[1])))
+        scores.append(ours(piece, BatchView.of(pool, blocks, [done, done], [piece.shape[1]] * 2)))
         done += piece.shape[1]
     close(torch.cat(scores, dim=1), ours(ids), 1e-2)
 
@@ -49,9 +49,9 @@ def test_rows_of_different_lengths(ours, new_tokens):
     pool = dirty_pool(16)
     blocks = [pool.allocate(blocks_for(n + new_tokens)) for n in lengths]
     for row, own, n in zip(rows, blocks, lengths):
-        ours(row[:, :n], BatchView(pool, [own], [0], n))
+        ours(row[:, :n], BatchView.of(pool, [own], [0], [n]))
     together = ours(torch.cat([row[:, n:] for row, n in zip(rows, lengths)]),
-                    BatchView(pool, blocks, lengths, new_tokens))
+                    BatchView.of(pool, blocks, lengths, [new_tokens] * 4))
     for i, row in enumerate(rows):
         close(together[i:i + 1], ours(row)[:, -new_tokens:], 1e-2)
 
@@ -83,4 +83,4 @@ def test_size_on_the_gpu():
         num_attention_heads=32, num_key_value_heads=8, head_dim=128, rms_norm_eps=1e-6,
         rope_theta=1_000_000, tie_word_embeddings=True)
     pool = BlockPool(qwen3_4b, 100, dtype=torch.bfloat16, device="meta")
-    assert pool.bytes == 100 * BLOCK_SIZE * 147_456
+    assert pool.bytes == 101 * BLOCK_SIZE * 147_456

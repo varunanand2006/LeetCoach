@@ -15,6 +15,10 @@ def add(s, tokens):
     return request
 
 
+def admitted(s):
+    return [request for group in s.admit() for request in group]
+
+
 def generate_one(s):
     """What the engine does to every running request in a step."""
     for request in s.running:
@@ -25,7 +29,7 @@ def generate_one(s):
 def test_newest_is_paused_and_resumes_first():
     s = scheduler(5)
     old, new = add(s, 16), add(s, 16)
-    assert list(s.admit()) == [old, new]
+    assert admitted(s) == [old, new]
     later = add(s, 16)
     s.pool.allocate(2)  # leaves one free block for two requests that each need one
     generate_one(s)
@@ -38,7 +42,7 @@ def test_newcomers_wait_for_spare_memory():
     s = scheduler(4)
     add(s, 10)
     newcomer = add(s, 20)
-    list(s.admit())
+    admitted(s)
     # It would fit, but with one block left for two growing requests, one would soon be paused.
     assert list(s.waiting) == [newcomer]
 
@@ -46,19 +50,19 @@ def test_newcomers_wait_for_spare_memory():
 def test_lone_request_may_use_everything():
     s = scheduler(2)
     alone = add(s, 17)
-    assert list(s.admit()) == [alone]
+    assert admitted(s) == [alone]
 
 
 def test_prefill_limit():
     s = scheduler(100)
     s.max_prefill_tokens = 50
     first, second, third = add(s, 40), add(s, 20), add(s, 20)
-    assert [list(s.admit()), list(s.admit())] == [[first], [second, third]]
+    assert [admitted(s), admitted(s)] == [[first], [second, third]]
 
 
 def test_first_come_first_served():
     s = scheduler(6)
     add(s, 16)
-    list(s.admit())
+    admitted(s)
     big, small = add(s, 64), add(s, 1)
-    assert list(s.admit()) == [] and list(s.waiting) == [big, small], "small requests must not starve big ones"
+    assert admitted(s) == [] and list(s.waiting) == [big, small], "small requests must not starve big ones"

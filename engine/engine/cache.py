@@ -22,7 +22,9 @@ class BlockPool:
     """
 
     def __init__(self, config, num_blocks, dtype=torch.float32, device="cpu"):
-        shape = (config.num_hidden_layers, num_blocks, BLOCK_SIZE, config.num_key_value_heads, config.head_dim)
+        # One extra block that no request ever gets, for writes that don't matter.
+        self.scratch = num_blocks
+        shape = (config.num_hidden_layers, num_blocks + 1, BLOCK_SIZE, config.num_key_value_heads, config.head_dim)
         self.keys = torch.zeros(shape, dtype=dtype, device=device)
         self.values = torch.zeros(shape, dtype=dtype, device=device)
         self.num_blocks = num_blocks
@@ -92,22 +94,31 @@ class BlockPool:
 class BatchView:
     """Lets the model read and write several requests' blocks as one padded batch.
 
-    Made fresh for every forward pass. Row i already has lengths[i] tokens cached in
-    block_lists[i], and every row adds the same number of new tokens.
+    Made fresh for every forward pass. Row i of table lists that request's blocks, and row i of
+    positions says where its new tokens go.
     """
 
-    def __init__(self, pool, block_lists, lengths, new_tokens):
-        device = pool.keys.device
-        self.pool = pool
-        self.span = max(lengths) + new_tokens
-        width = blocks_for(self.span)
-        # Rows shorter than the longest are padded with block 0. Its contents don't matter:
-        # the causal mask already hides every position after a row's own newest token.
-        self.table = torch.tensor(
-            [(blocks + [0] * width)[:width] for blocks in block_lists], device=device)
-        self.positions = torch.tensor(lengths, device=device)[:, None] + torch.arange(new_tokens, device=device)
-        self.write_block = self.table.gather(1, self.positions // BLOCK_SIZE)
-        self.write_offset = self.positions % BLOCK_SIZE
+    def __init__(self, pool, table, positions, newest=None):
+        self.pool, self.table, self.positions = pool, table, positions
+        self.newest = newest  # which new token is each row's last real one, or None if all are real
+        self.span = table.shape[1] * BLOCK_SIZE
+        self.write_block = table.gather(1, positions // BLOCK_SIZE)
+        self.write_offset = positions % BLOCK_SIZE
+
+    @classmethod
+    def of(cls, pool, block_lists, lengths, new_tokens):
+        """Row i has lengths[i] tokens cached in block_lists[i] and adds new_tokens[i] more.
+
+        Short rows are padded at the end, both in blocks and in new tokens. Padding is never
+        read, because the causal mask hides everything after a row's own newest token. It is
+        written, though, so it goes to the scratch block or to a row's own unused room.
+        """
+        device, longest = pool.keys.device, max(new_tokens)
+        width = blocks_for(max(lengths) + longest)
+        table = torch.tensor([blocks + [pool.scratch] * (width - len(blocks)) for blocks in block_lists], device=device)
+        positions = torch.tensor(lengths, device=device)[:, None] + torch.arange(longest, device=device)
+        newest = None if min(new_tokens) == longest else torch.tensor([n - 1 for n in new_tokens], device=device)
+        return cls(pool, table, positions, newest)
 
     def append(self, layer, keys, values):
         """Store one layer's new (B, K, T, D) and return the full history, (B, K, span, D)."""
@@ -117,4 +128,4 @@ class BatchView:
         blocks[self.write_block, self.write_offset] = new.transpose(1, 2)
         # Copies the batch's blocks side by side. vLLM avoids this copy with GPU code that
         # reads scattered blocks directly.
-        return blocks[self.table].flatten(1, 2)[:, :self.span].transpose(1, 2)
+        return blocks[self.table].flatten(1, 2).transpose(1, 2)

@@ -20,10 +20,9 @@ class RMSNorm(nn.Module):
 
     def forward(self, x):
         """Scale the last dimension to a root mean square of 1, then multiply by weight."""
-        # In float32 even when the model isn't: squaring and averaging loses too much in bfloat16.
-        wide = x.float()
-        wide = wide * torch.rsqrt(wide.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * wide.to(x.dtype)
+        # Works in float32 inside, which matters: squaring loses too much in bfloat16. Written
+        # out by hand this is eight operations, and on a GPU this one call is a single one.
+        return F.rms_norm(x, self.weight.shape, self.weight, self.eps)
 
 
 class MLP(nn.Module):
@@ -59,7 +58,9 @@ def apply_rope(x, cos, sin):
     first, second = x.chunk(2, dim=-1)
     # Matching dtypes keeps a half-precision model from being promoted to float32.
     cos, sin = cos.to(x.dtype), sin.to(x.dtype)
-    return torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
+    # addcmul multiplies and adds in one operation.
+    return torch.cat((torch.addcmul(first * cos, second, sin, value=-1),
+                      torch.addcmul(second * cos, first, sin)), dim=-1)
 
 
 def causal_mask(positions, span):
@@ -103,7 +104,8 @@ class Attention(nn.Module):
         q = self.q_norm(split_heads(self.q_proj(x))).transpose(1, 2)
         k = self.k_norm(split_heads(self.k_proj(x))).transpose(1, 2)
         v = split_heads(self.v_proj(x)).transpose(1, 2)
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        # Together, because one large operation costs a GPU less than two small ones.
+        q, k = apply_rope(torch.cat((q, k), dim=1), cos, sin).split((self.num_heads, self.num_kv_heads), dim=1)
 
         if cache is not None:
             k, v = cache.append(self.layer, k, v)
@@ -112,7 +114,9 @@ class Attention(nn.Module):
         # once per query head, line those heads' queries up as extra rows of one shared head.
         shared_by = self.num_heads // self.num_kv_heads
         q = q.reshape(batch, self.num_kv_heads, shared_by * tokens, self.head_dim)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask.repeat(1, 1, shared_by, 1))
+        if tokens > 1:  # a single token's mask already fits every row
+            mask = mask.repeat(1, 1, shared_by, 1)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = out.reshape(batch, self.num_heads, tokens, self.head_dim)
         return self.o_proj(out.transpose(1, 2).reshape(batch, tokens, -1))
 
@@ -148,7 +152,7 @@ class Qwen3(nn.Module):
         """Token IDs (B, T) -> a score for every possible next token (B, T, vocab_size).
 
         cache is a BatchView. With one, token_ids holds only the tokens it doesn't have yet.
-        last_only scores just the final position, which is all that generating needs.
+        last_only scores just each row's newest token, which is all that generating needs.
         """
         if cache is None:
             span = token_ids.shape[1]
@@ -156,12 +160,15 @@ class Qwen3(nn.Module):
         else:
             span, positions = cache.span, cache.positions
         mask = causal_mask(positions, span)
-        cos, sin = (part[:, None] for part in rope(self.config, positions))  # the same for every head
         x = self.embed_tokens(token_ids)
+        # Prepared once here rather than in every layer. The rotation is the same for every head.
+        cos, sin = (part[:, None].to(x.dtype) for part in rope(self.config, positions))
+        mask = torch.zeros((), dtype=x.dtype, device=x.device).masked_fill(~mask, float("-inf"))
         for layer in self.layers:
             x = layer(x, cos, sin, mask, cache)
         if last_only:
-            x = x[:, -1:]
+            x = x[:, -1:] if cache is None or cache.newest is None else x.gather(
+                1, cache.newest[:, None, None].expand(-1, 1, x.shape[-1]))
         x = self.norm(x)
         if self.lm_head is None:
             return F.linear(x, self.embed_tokens.weight)

@@ -22,6 +22,6 @@ COPY engine/engine/ engine/
 COPY --from=rules /rules.json .
 
 # HF_HOME is a folder on the GPU machine, so a restarted container finds the model already there.
-ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 HF_HOME=/models PYTORCH_ALLOC_CONF=expandable_segments:True
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 HF_HOME=/models
 EXPOSE 8000
 ENTRYPOINT ["python", "-m", "engine.server", "--host", "0.0.0.0", "--pin", "rules.json"]

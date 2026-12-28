@@ -66,11 +66,14 @@ class Scheduler:
     never changes its answer.
     """
 
-    def __init__(self, pool, max_batch, max_prefill_tokens, prefix_cache=True):
+    def __init__(self, pool, max_batch, max_prefill_tokens, prefix_cache=True, max_group_tokens=512):
         self.pool = pool
         self.max_batch = max_batch
         self.max_prefill_tokens = max_prefill_tokens
         self.prefix_cache = prefix_cache
+        # Reading prompts together takes less time in total, but then each waits for the whole
+        # group. This is the balance between the two.
+        self.max_group_tokens = max_group_tokens
         self.waiting = deque()
         self.running = []  # oldest first
         self.preemptions = 0
@@ -96,14 +99,19 @@ class Scheduler:
         return list(self.running)
 
     def admit(self):
-        """Yield waiting requests as they join the batch, while there is room.
+        """Yield groups of waiting requests to read together, while there is room.
 
-        Run each one before asking for the next. Then requests that arrive together can
-        already reuse what the first of them computed.
+        Run each group before asking for the next. Requests that need the same missing text
+        go in different groups, so the later ones can reuse what the first one computes.
         """
         first, budget = True, self.max_prefill_tokens
+        group, longest, computing = [], 0, set()
         while self.waiting and len(self.running) < self.max_batch:
             request = self.waiting[0]
+            if group and not self._can_join(request, len(group), longest, computing):
+                yield group
+                group, longest, computing = [], 0, set()
+                continue  # running the group may have changed what is cached or free
             # The last token always has to run, because its output picks the next token.
             reused = self.find_prefix(request, len(request.tokens) - 1)
             cached = len(reused) * BLOCK_SIZE
@@ -114,7 +122,7 @@ class Scheduler:
             too_long = not first and len(request.tokens) - cached > budget
             if self.pool.free_blocks < needed + spare or too_long:
                 self.pool.release(reused)
-                return
+                break
             first = False
             budget -= len(request.tokens) - cached
             self.waiting.popleft()
@@ -123,7 +131,25 @@ class Scheduler:
             if not request.output:
                 request.reused = cached
             self.running.append(request)
-            yield request
+            group.append(request)
+            longest = max(longest, len(request.tokens) - cached)
+            if self.prefix_cache:
+                computing.add(request.block_key(len(reused)) if len(request.tokens) >= cached + BLOCK_SIZE else None)
+        if group:
+            yield group
+
+    def _can_join(self, request, count, longest, computing):
+        """Whether a request can be read together with a group of others."""
+        reused = self.find_prefix(request, len(request.tokens) - 1)
+        self.pool.release(reused)
+        missing = len(request.tokens) - len(reused) * BLOCK_SIZE
+        # Everyone is padded to the longest, so a very uneven group would mostly read padding.
+        if max(longest, missing) * (count + 1) > self.max_group_tokens:
+            return False
+        if not self.prefix_cache or missing < BLOCK_SIZE:
+            return True
+        key = request.block_key(len(reused))
+        return key is None or key not in computing
 
     def find_prefix(self, request, limit):
         """Hold and return the blocks already computed for the start of a request."""

@@ -132,7 +132,8 @@ def test_random_traffic(ours, seed):
     """Random arrivals, sizes and cancels with too little memory, checking the books every step."""
     rng = random.Random(seed)
     engine = Engine(ours, cache_tokens=rng.choice([160, 240, 400]), max_batch=rng.choice([2, 5, 16]),
-                    max_prefill_tokens=rng.choice([1, 64, 2048]))
+                    max_prefill_tokens=rng.choice([1, 64, 2048]), record_decode=seed % 2 == 1,
+                    max_group_tokens=rng.choice([1, 100, 2048]))
     jobs = []
     for _ in range(120):
         if rng.random() < 0.25:

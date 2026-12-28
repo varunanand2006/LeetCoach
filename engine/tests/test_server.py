@@ -125,6 +125,23 @@ def test_tokens_arrive_one_by_one(server):
     assert times[-1] - times[0] > 0.3
 
 
+def test_first_words_do_not_wait_for_other_prompts(server):
+    """Two prompts that need the same missing text are read one after the other."""
+    server.delay = 0.2
+
+    def first_word(content):
+        with server.stream(content, shared_chars=40) as response:
+            for line in response.iter_lines():
+                if '"content": "' in line and '"role"' not in line:
+                    return time.perf_counter()
+
+    with server.stream("busy", max_tokens=1000) as busy, ThreadPoolExecutor(2) as pool:
+        lines = busy.iter_lines()
+        next(lines)
+        times = list(pool.map(first_word, ["p" * 40 + "a", "p" * 40 + "b"]))
+    assert abs(times[0] - times[1]) > 0.1
+
+
 def test_whole_reply(server, ours):
     reply = server.post().json()
     assert reply["choices"][0]["message"]["content"] == expected_text(ours, "hello", 10)
