@@ -70,6 +70,10 @@ class Worker:
         self.inbox.put(("submit", reply))
         return reply
 
+    def prefill(self, prefix_ids):
+        """Read a public prefix ahead of time, when the engine has nothing better to do."""
+        self.inbox.put(("prefill", prefix_ids))
+
     def _run(self):
         try:
             while self._read_inbox():
@@ -101,6 +105,8 @@ class Worker:
                     self.engine.cancel(reply.request)
                     self._close_finished()
                     self._on_step()
+            elif action == "prefill":
+                self.engine.prefill(reply)
             elif len(self.engine.scheduler.waiting) >= self.max_waiting:
                 reply._send(Overloaded("too many requests are waiting"))
             else:

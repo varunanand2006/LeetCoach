@@ -36,6 +36,7 @@ DOWN_TTL = 30
 # Longest silence allowed, before the first token or between tokens. Also sheds load:
 # a cluster too busy to start replying in this time loses the request to Bedrock.
 READ_TIMEOUT = 8
+PREFILL_TIMEOUT = 2
 # Must leave room inside the Lambda's 60s Timeout. Being killed there skips the refund.
 TOTAL_TIMEOUT = 40
 
@@ -107,6 +108,27 @@ def _reuse_fields(public_chars, user_id):
     if user_id:
         fields['user'] = hmac.new(API_KEY.encode(), user_id.encode(), hashlib.sha256).hexdigest()
     return fields
+
+
+def prefill(prompts):
+    """Ask the engine to read prompts nobody has asked about yet. prompts is [(system_prompt,
+    public_chars)]. Returns whether it agreed. Only a head start, so failing changes nothing
+    for the user, and never marks the cluster as down."""
+    if not ENABLED or not prompts or not is_up():
+        return False
+    try:
+        for system_prompt, public_chars in prompts:
+            request = urllib.request.Request(
+                f'{URL}/v1/prefill',
+                data=json.dumps({'messages': [{'role': 'system', 'content': system_prompt}],
+                                 'shared_chars': public_chars}).encode('utf-8'),
+                headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {API_KEY}'},
+            )
+            urllib.request.urlopen(request, timeout=PREFILL_TIMEOUT).close()
+    except Exception as e:
+        print(f"Prefill failed: {e}")
+        return False
+    return True
 
 
 def try_stream(mode, system_prompt, messages, max_tokens, public_chars=0, user_id=None):

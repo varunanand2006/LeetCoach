@@ -142,6 +142,20 @@ def test_first_words_do_not_wait_for_other_prompts(server):
     assert abs(times[0] - times[1]) > 0.1
 
 
+def test_prefill(server):
+    """The panel opens, then someone asks. Only the public part may be read early."""
+    def prefill(shared_chars, headers=KEY):
+        body = {"messages": [{"role": "system", "content": "p" * 48 + "secret" * 8}], "shared_chars": shared_chars}
+        return CLIENT.post(f"{server.url}/v1/prefill", json=body, headers=headers).status_code
+
+    assert prefill(48, headers={}) == 401 and prefill(0) == 422
+    assert prefill(48) == 202
+    server.wait_until(lambda: server.metric("engine_prefilled_tokens_total") == 48)
+    assert server.metric("engine_prompt_tokens_total") == 0
+    reply = server.post("p" * 48 + "code", shared_chars=48).json()
+    assert reply["usage"]["prompt_tokens_details"]["cached_tokens"] == 48
+
+
 def test_whole_reply(server, ours):
     reply = server.post().json()
     assert reply["choices"][0]["message"]["content"] == expected_text(ours, "hello", 10)

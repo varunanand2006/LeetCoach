@@ -156,6 +156,22 @@ whole text up to that point is identical.
 
 Requests share nothing unless they say what is public.
 
+## Early prefill
+
+When LeetCoach's side panel opens on a problem, it can tell the engine before anyone asks a
+question. The engine then reads the rules and problem into the prefix cache, so the first hint only
+has the user's code left to read. After each hint, the panel announces the next level.
+
+It is only ever a head start:
+
+- It runs when nobody is waiting for a reply, 256 tokens at a time, so a click waits for one piece at most.
+- It holds no memory between pieces. A real request can take the memory, or reuse what is done so far.
+- Only public text is read early, never code. The newest 16 announcements are kept, newest first.
+
+On a laptop CPU with Qwen3-0.6B, tokens left to read fell from 219 to 127 and the median first word from
+2.6 s to 1.5 s (24 hints, `inference/session_test.py`). On a GPU expect far less, because one user's
+whole first token takes only 57 ms there and the model pass it can't avoid takes 36. Not measured yet.
+
 ## Server
 
 `POST /v1/chat/completions` follows OpenAI's format, so anything written for vLLM can call it.
@@ -163,6 +179,8 @@ It needs the key in `ENGINE_API_KEY`. `/health` and `/metrics` don't. Two fields
 
 - `shared_chars` (our addition): how many characters of the first message are public.
 - `user`: whose prompt it is. Only they can reuse the rest.
+
+`POST /v1/prefill` takes `messages` and `shared_chars`, and answers 202 at once.
 
 How it behaves when something goes wrong:
 
@@ -223,6 +241,12 @@ python inference/local_check.py --image leetcoach-engine
 9. **Compare with vLLM on the same GPU** (next)
 10. Smaller weights through quantization, since reading them is now the limit
 
-Later: early prefill when the side panel opens, and fine-tuning.
+Later: fine-tuning.
+
+**Tried and dropped: speculative decoding.** On the 420 saved hints, guessing from repeated text in the prompt
+gives 1.1-1.2 tokens per pass, since hints average 30 tokens and rarely quote the prompt. Using
+Qwen3-0.6B to guess would give about 2, an estimated 25% off the time per token for one request, but only 8 replies
+were checked. That saves about 0.3 s at the end of a hint and nothing before the first word, for a second
+model and a second cache.
 
 Every step keeps the earlier tests passing. A faster engine that gives different answers is a bug.

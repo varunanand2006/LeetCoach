@@ -142,7 +142,7 @@ def main():
         steps = [('ana, first request ever', 'ana', {}), ('ben, same problem and code', 'ben', {}),
                  ('ana, after editing a line', 'ana', {'code': edited}), ('eve, in Java', 'eve', {'language': 'Java'}),
                  ('eve, in Rust (not preloaded)', 'eve', {'language': 'Rust'})]
-        reused = []
+        reused, early = [], -1
         print(f'{"request":<30} {"prompt":>6} {"reused":>6} {"first token":>12}')
         for name, user, extra in steps:
             before = metric('engine_prompt_tokens_total'), metric('engine_reused_tokens_total'), metric('engine_requests_total')
@@ -163,6 +163,24 @@ def main():
         check('another user also reuses the problem', ben > ana)
         check('editing code reuses your own unchanged lines', ana_edited > ben)
         check('Java rules were preloaded too', java > 0)
+        # Someone opens a problem nobody has seen, then asks for a hint.
+        other = {'difficulty': 'Easy', 'tags': ['String'], 'description': (
+            'Given a string s containing just the characters of three kinds of brackets, determine if the input '
+            'string is valid. Open brackets must be closed by the same type, and in the correct order. ' * 2)}
+        check('opening the panel is accepted', ask(backend, 'zoe', 'prefill', problem=other)[0] == '{"prefill": true}')
+        deadline = time.monotonic() + 20
+        while metric('engine_prefilled_tokens_total') == 0 or metric('engine_prefilled_tokens_total') != early:
+            early = metric('engine_prefilled_tokens_total')
+            if time.monotonic() > deadline:
+                raise SystemExit('the engine never read the problem early')
+            time.sleep(1)
+        before = metric('engine_reused_tokens_total'), metric('engine_requests_total')
+        _, seconds = ask(backend, 'zoe', problem=other)
+        while metric('engine_requests_total') == before[1]:
+            time.sleep(0.05)
+        gained = metric('engine_reused_tokens_total') - before[0]
+        print(f'zoe, after opening the panel: {early:.0f} tokens read early, {gained:.0f} reused, {seconds:.2f}s')
+        check('the first hint finds the problem already read', gained >= ana + early)
         served = metric('engine_requests_total')
         check('analyze stays on Bedrock', ask(backend, 'ana', 'analyze')[0] == 'BEDROCK')
         check('diagrams stay on Bedrock', ask(backend, 'ana', wantsDiagram=True)[0] == 'BEDROCK')

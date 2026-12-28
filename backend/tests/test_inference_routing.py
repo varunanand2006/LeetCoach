@@ -27,7 +27,7 @@ def check(name, got, want=True):
 
 
 class FakeVLLM(BaseHTTPRequestHandler):
-    behaviour, health, hits, probes, last = 'ok', 200, 0, 0, None
+    behaviour, health, hits, probes, last, seen = 'ok', 200, 0, 0, None, []
 
     def log_message(self, *a):
         pass
@@ -42,6 +42,7 @@ class FakeVLLM(BaseHTTPRequestHandler):
         F.hits += 1
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         F.last = {'path': self.path, 'auth': self.headers['Authorization'], 'body': body}
+        F.seen.append(F.last)
         if F.behaviour in ('500', '400'):
             self.send_response(int(F.behaviour))
             self.end_headers()
@@ -223,6 +224,35 @@ saved, L.HAIKU_MODEL_ID = L.HAIKU_MODEL_ID, 'us.anthropic.claude-haiku-5-5'
 ask()
 check('Haiku 5.5: thinking off', FakeBedrock.calls[-1][1].get('thinking'), {'type': 'disabled'})
 L.HAIKU_MODEL_ID = saved
+
+# --- Early prefill: reading the problem when the panel opens -----------------
+charges = []
+L.check_and_update_usage = lambda user, cost=1: charges.append(cost) or L.BUCKET_FREE
+PROBLEM = {'difficulty': 'Easy', 'tags': ['Array'], 'description': 'Sum two numbers. n <= 105'}
+for coaching, modes in (('learn', ['hint', 'dsa']), ('practice', ['hint']), ('interview', ['hint', 'feedback'])):
+    same = {'problem': PROBLEM, 'language': 'Python3', 'slug': 'two-sum', 'coachingMode': coaching, 'hintLevel': 2}
+    reset()
+    FakeVLLM.seen.clear()
+    check(f'prefill/{coaching}: accepted', ask('prefill', **same), '{"prefill": true}')
+    early = [r['body'] for r in FakeVLLM.seen]
+    check(f'prefill/{coaching}: only the prefill endpoint', {r['path'] for r in FakeVLLM.seen}, {'/v1/prefill'})
+    check(f'prefill/{coaching}: one per button', len(early), len(modes))
+    check(f'prefill/{coaching}: free, and never Bedrock', (charges, FakeBedrock.calls), ([], []))
+    for mode, sent_early in zip(modes, early):
+        ask(mode, code='SECRET', submissionResult={'status': 'Wrong Answer', 'input': 'MINE'}, **same)
+        real, n = FakeVLLM.last['body'], sent_early['shared_chars']
+        check(f'prefill/{coaching}/{mode}: exactly the text the click needs',
+              (n, sent_early['messages'][0]['content'][:n]), (real['shared_chars'], real['messages'][0]['content'][:n]))
+    charges.clear()
+reset(enabled=False)
+check('prefill: off with the cluster', (ask('prefill', **same), FakeVLLM.hits, FakeVLLM.probes), ('{"prefill": false}', 0, 0))
+reset(health=503)
+check('prefill: cluster down', (ask('prefill', **same), FakeVLLM.hits), ('{"prefill": false}', 0))
+reset('500')
+check('prefill: failing leaves the cluster up', (ask('prefill', **same), I._health['up']), ('{"prefill": false}', True))
+reset()
+check('prefill: nothing to read without a problem', (ask('prefill', problem=None), FakeVLLM.hits), ('{"prefill": false}', 0))
+L.check_and_update_usage = lambda user, cost=1: L.BUCKET_FREE
 
 # --- Prompt layout: rules -> problem -> code --------------------------------
 for mode in ('hint', 'analyze', 'dsa', 'optimize', 'feedback', 'review', 'chat'):

@@ -39,6 +39,10 @@ export function setPurchasedCredits(count) { purchasedCredits = count; }
 export let paymentsEnabled = false;
 export function setPaymentsEnabled(on) { paymentsEnabled = !!on; }
 
+/** Whether to announce problems early with `prefill`. Reported by the server, like paymentsEnabled. */
+export let prefillEnabled = false;
+export function setPrefillEnabled(on) { prefillEnabled = !!on; }
+
 /**
  * Purchasable packs, for display only. Prices mirror `CHECKOUT_PACKS` in
  * lambda_function.py and credit counts mirror `PACKS` in payments/app.py — the

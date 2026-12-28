@@ -36,6 +36,11 @@ class StreamOptions(BaseModel):
     include_usage: bool = False
 
 
+class PrefillRequest(BaseModel):
+    messages: list[Message] = Field(min_length=1)
+    shared_chars: int = Field(gt=0)
+
+
 class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     max_tokens: int = Field(512, ge=1)
@@ -54,13 +59,14 @@ class ChatRequest(BaseModel):
 class Metrics:
     def __init__(self, engine):
         self.registry = CollectorRegistry()
-        self._engine, self._preemptions = engine, 0
+        self._engine, self._preemptions, self._prefilled = engine, 0, 0
         make = {"registry": self.registry}
         self.requests = Counter("engine_requests", "Finished requests", ["reason"], **make)
         self.prompt = Counter("engine_prompt_tokens", "Prompt tokens received", **make)
         self.reused = Counter("engine_reused_tokens", "Prompt tokens served from the prefix cache", **make)
         self.generated = Counter("engine_generated_tokens", "Tokens generated", **make)
         self.preemptions = Counter("engine_preemptions", "Requests paused for lack of memory", **make)
+        self.prefilled = Counter("engine_prefilled_tokens", "Prompt tokens read before anyone asked", **make)
         self.refused = Counter("engine_refused", "Requests turned away while overloaded", **make)
         self.running = Gauge("engine_running", "Requests generating now", **make)
         self.waiting = Gauge("engine_waiting", "Requests in the queue", **make)
@@ -77,6 +83,8 @@ class Metrics:
         self.free.set(self._engine.pool.free_blocks)
         self.preemptions.inc(scheduler.preemptions - self._preemptions)
         self._preemptions = scheduler.preemptions
+        self.prefilled.inc(self._engine.prefilled_tokens - self._prefilled)
+        self._prefilled = self._engine.prefilled_tokens
 
     def finish(self, request):
         self.requests.labels(request.finish_reason).inc()
@@ -111,6 +119,17 @@ def create_app(engine, tokenizer, api_key, max_waiting=32, max_prompt_tokens=819
     @app.get("/metrics")
     def show_metrics():
         return Response(generate_latest(metrics.registry), media_type="text/plain; version=0.0.4")
+
+    # Ours, not OpenAI's. Answers at once, because the work waits until the engine is idle.
+    @app.post("/v1/prefill", dependencies=[Depends(check_key)], status_code=202)
+    async def prefill(body: PrefillRequest):
+        if worker.failed:
+            raise HTTPException(503, "the engine crashed")
+        prompt, shared = tokenizer.encode_shared([m.model_dump() for m in body.messages], body.shared_chars)
+        if shared > max_prompt_tokens:
+            raise HTTPException(400, f"the prompt is {shared} tokens, the limit is {max_prompt_tokens}")
+        worker.prefill(prompt[:shared])  # never the private part
+        return {}
 
     @app.post("/v1/chat/completions", dependencies=[Depends(check_key)])
     async def chat(body: ChatRequest, http: Request):

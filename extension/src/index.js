@@ -14,7 +14,7 @@ import {
   chatEl, inputEl, modeBtnHint, modeBtnAnalyze, modeBtnThird, coachingToggleEl,
   settingsToggleEl, menuDiagramEl, menuReviewEl, menuClearEl, menuResetHintEl, menuBuyEl
 } from './ui.js';
-import { fetchUsageFromServer, streamResponse, createCheckoutSession } from './api.js';
+import { fetchUsageFromServer, streamResponse, createCheckoutSession, prefillProblem } from './api.js';
 import { renderMarkdown } from './markdown.js';
 import { renderDiagramsIn } from './diagram.js';
 import { getMonacoCode, getSubmissionResult } from './scraper.js';
@@ -37,6 +37,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setCoachingMode(newMode);
     await chrome.storage.local.set({ coachingMode: newMode });
     syncCoachingToggle();
+    announceProblem();
   });
 
   settingsToggleEl.addEventListener('click', (e) => {
@@ -142,6 +143,12 @@ async function tryRestoreChat(state) {
   }
 }
 
+/** Lets the engine read the open problem before the user asks. See prefillProblem. */
+function announceProblem() {
+  const state = getTabState(activeTabId);
+  prefillProblem(state.baseContext, coachingMode, state.hintLevel);
+}
+
 async function initPanel() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -162,8 +169,11 @@ async function initPanel() {
     state.baseContext = context;
     updateHeader(context);
     removeEmptyState();
-    if (context.userId) fetchUsageFromServer(context.userId);
+    // The usage response says whether announcing is on, so it has to come first.
+    const usage = context.userId ? fetchUsageFromServer(context.userId) : null;
     await tryRestoreChat(state);
+    await usage;
+    announceProblem();
   } catch (_err) { /* Not on a problem page */ }
 }
 
@@ -225,6 +235,7 @@ function setupNavigationDetection() {
         updateHeader(context);
         syncHintBadge();
         await tryRestoreChat(state);
+        announceProblem();
       }
     } catch (_err) { /* content.js not injected */ }
   });
@@ -264,6 +275,7 @@ function setupNavigationDetection() {
             removeEmptyState();
             await tryRestoreChat(state);
           }
+          announceProblem();
         }
       } catch (_err) { /* Not a LeetCode page */ }
     }
@@ -443,6 +455,7 @@ async function handleModeRequest(mode) {
     if (mode === 'hint' && hintLevel < 3) {
       state.hintLevel++;
       syncHintBadge();
+      announceProblem();  // each level has its own rules, so the next hint is a new prompt
     }
     state.history.push(
       { role: 'user', content: labels[mode] },

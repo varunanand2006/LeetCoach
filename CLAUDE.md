@@ -37,6 +37,8 @@ interface for code feedback, hints, and DSA guidance.
 - Side panel enabled only on leetcode.com/problems/* tabs; auto-opens on icon click
 - Keyboard shortcut Cmd+Shift+L / Ctrl+Shift+L to reopen
 - Lambda response is streamed — `InvokeMode: RESPONSE_STREAM` in template.yaml; chunks posted directly to Lambda Runtime API via chunked HTTP; bootstrap's duplicate buffered post is intercepted by monkey-patching `runtime_client.post_invocation_result` (the C extension module, not the Python class — the Python class varies between bundled and system awslambdaric versions)
+- **That patch must accept any arguments.** AWS updated its runtime to pass a fourth one, and `_guarded_post` took three, so the live process crashed after every reply (`Runtime.ExitError` on all 27 runs logged 2026-12-22 to 24). Users still got answers, but nothing stayed warm. Fixed in the repo 2026-12-28, **not deployed yet**. After touching it, run `backend/tests/runtime_check.py` in Docker, and watch the Lambda `Errors` metric
+- Each AI request logs one `steps mode=... auth= usage= context= model= total=` line in ms, covering everything the Lambda does before the first word
 - RESPONSE_STREAM Lambdas do NOT propagate `statusCode` from a returned dict — all non-AI responses (errors, usage JSON) must also use `_stream_to_runtime`, never return a dict
 - Weekly limit errors are streamed as JSON `{"error": "weekly_limit_reached", ...}`; the frontend detects them by attempting `JSON.parse` on the full response after streaming completes
 - userId is read from LeetCode nav by parsing the href of `a[href*="/u/"]` links (not innerText — LeetCode is a React SPA and the text may not be present in the isolated content script world)
@@ -95,7 +97,7 @@ interface for code feedback, hints, and DSA guidance.
 ## Backend
 - Single handler in lambda_function.py; `inference.py` holds the cluster router
 - Receives: `{ mode, message, problem, code, language, history, hintLevel, submissionResult, userId, coachingMode, slug, wantsDiagram }`
-  - `mode`: `"chat"` | `"hint"` | `"analyze"` | `"dsa"` | `"optimize"` | `"feedback"` | `"review"` | `"usage"`
+  - `mode`: `"chat"` | `"hint"` | `"analyze"` | `"dsa"` | `"optimize"` | `"feedback"` | `"review"` | `"usage"` | `"prefill"`
   - `problem`: `{ difficulty, tags, description }` (name/number/slug intentionally omitted)
   - `hintLevel`: 1–3 (hint mode only)
   - `submissionResult`: `{ status, input, expected, actual, message }` or null
@@ -223,6 +225,8 @@ interface for code feedback, hints, and DSA guidance.
 - **First engine run, 2026-12-27**: Qwen3-4B on one L4, up in 5 minutes, results in `engine/README.md`. Prefix caching halves the first-token wait. Practice hints name the technique in 22 of 180 cases against Haiku's 2, so **don't connect real users yet**. From this PC the network adds 0.4-0.5s per request, so read first-token times from the engine's `/metrics`
 - **Overhead work measured 2026-12-28** (table in `engine/README.md`): the median first token is about twice as fast with 8 prompts at once. The CUDA graph in `engine/engine/decode.py` was slower at 8 or more requests, so it is off unless `--record`. The limit is now reading weights from GPU memory, so the next speedup is quantization, not less overhead. Anything padded must write to `pool.scratch`, never a real block
 - **After every engine image build, run `aws ecs update-service --force-new-deployment`**: ECS pins `latest` to the image it meant at the last deployment, so new GPUs silently run the old engine. Before measuring, check the image digest on the machine
+- **Early prefill**: the panel sends `mode: 'prefill'` when a problem opens, when the coaching mode changes and after each hint. It is free, never reaches Bedrock, and is off unless the `usage` response says `prefillEnabled` (true only when the cluster is enabled). `prefill_prompts()` must build the same text as the real request up to `CODE_MARKER`, which the router tests check. **Before enabling it for real users, say in `docs/privacy.html` that the problem text is sent when the panel opens**, and note that the panel change needs a Chrome Web Store release
+- `inference/session_test.py` simulates people using LeetCoach, `--at-once 1` for quiet traffic and `8` for busy, with early prefill on for every other person. Change `--seed` between runs, or the problems are already cached
 - `inference/load_test.py` benchmarks whatever is running and saves JSON to `inference/results/`. It never starts or stops GPUs. `--layout code-first` is the old prompt order and the stack's `PrefixCaching` parameter toggles the cache, for the prefix caching experiment. Replies are forced to one length and every request's code is unique, so runs stay comparable. Results record the live GPU count and settings from AWS
 - **Known quality gap**: in the first live test, Qwen2.5-Coder-7B named the dictionary in a level 1 Practice hint, which Haiku 4.5 did in 0 of 8 samples. Fix that before connecting real users
 - **The $50 budget counts all AWS spend, net of credits.** While credits last, a forgotten GPU (~$0.85/hour) spends them without tripping the kill switch. After that it does trip, which cuts off Bedrock for paying users while the GPU keeps billing. The idle load balancer alone is ~$16/month, so delete the stack when it isn't in use
@@ -360,8 +364,9 @@ The 14-day window is a choice, not a requirement. The webhook already implements
 - `python backend/tests/test_usage_buckets.py` — 36 cases, two-balance charge/refund
 - `python backend/tests/test_checkout.py` — 34 cases, checkout session + the cross-package price contract
 - `python payments/tests/test_webhook.py` — 42 cases, signature verification, idempotency, refunds
-- `python backend/tests/test_inference_routing.py` — 117 cases, cluster routing, fallback, refunds, prompt layout and what the engine may reuse, against a local fake vLLM server
+- `python backend/tests/test_inference_routing.py` — 138 cases, cluster routing, early prefill, fallback, refunds, prompt layout and what the engine may reuse, against a local fake vLLM server
 - `python inference/tests/test_load_test.py` — 30 cases, checks the load tester's numbers against a fake vLLM with known timings
+- `python inference/tests/test_session_test.py` — 17 cases, checks the user simulator against a fake engine
 - `python backend/tests/test_exponents.py` — 45 cases, exponent repair and hint reveal rules
 - `python finetune/tests/test_eval.py` — 99 cases, eval cases, scoring rules and the runner against fakes
 - `python finetune/tests/test_dataset.py` — 87 cases, splits, input limits, bug maker, filters and assembly

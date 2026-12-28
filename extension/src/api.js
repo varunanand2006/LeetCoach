@@ -3,6 +3,7 @@
 import {
   API_URL, getThisMonday, setWeeklyRequestsUsed, weeklyRequestsUsed,
   setPurchasedCredits, purchasedCredits, setPaymentsEnabled,
+  setPrefillEnabled, prefillEnabled,
   WEEKLY_LIMIT, DIAGRAM_COST, REVIEW_COST,
 } from './state.js';
 import {
@@ -84,6 +85,7 @@ export async function fetchUsageFromServer(userId) {
     const data = JSON.parse(text);
     // Read before the balance check — the flag is independent of usage numbers.
     setPaymentsEnabled(data.paymentsEnabled === true);
+    setPrefillEnabled(data.prefillEnabled === true);
     syncPaymentsUI();
 
     if (typeof data.weeklyRequests === 'number') {
@@ -102,6 +104,44 @@ export async function fetchUsageFromServer(userId) {
       updateUsageIndicator();
     }
   } catch (_e) { /* fail silently — local count remains */ }
+}
+
+/** Problems the engine has already been told about, so switching tabs doesn't repeat them. */
+const announced = new Set();
+
+/**
+ * Tell the backend which problem is open, so it can read it before the user asks.
+ * Free, and only a head start: it never signs anyone in and failures are ignored.
+ */
+export async function prefillProblem(context, coachingMode, hintLevel) {
+  if (!prefillEnabled || !context?.slug || !context.description) return;
+  const key = [context.slug, context.language, coachingMode, hintLevel].join('|');
+  if (announced.has(key)) return;
+  announced.add(key);
+  try {
+    const token = await getAuthToken(false);
+    const response = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      body: JSON.stringify({
+        mode: 'prefill',
+        // Must match handleModeRequest, or the text read early won't be the text needed.
+        problem: {
+          difficulty: context.difficulty ?? null,
+          tags: context.tags ?? [],
+          description: context.description,
+        },
+        language: context.language ?? null,
+        slug: context.slug,
+        coachingMode,
+        hintLevel,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (JSON.parse(await response.text()).prefill !== true) announced.delete(key);
+  } catch (_e) {
+    announced.delete(key);
+  }
 }
 
 /**
