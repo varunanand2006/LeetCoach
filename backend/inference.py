@@ -1,4 +1,4 @@
-"""Routes requests to the self-hosted vLLM cluster when it is up.
+"""Routes requests to our own inference engine (engine/) when it is up.
 
 The contract with the handler is try_stream(): it returns an iterator only once
 the first token has arrived, and None for every other outcome. So None always
@@ -6,6 +6,8 @@ means nothing has reached the user, and Bedrock can still answer from scratch.
 After that first token there is no clean way to restart a half-shown reply, so
 failures raise and the handler refunds the prompt.
 """
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -25,7 +27,7 @@ MODES = {m.strip() for m in os.environ.get('CLUSTER_MODES', 'hint,dsa,feedback')
 # chat needs the get_solution tool loop, which only the Bedrock path implements.
 MODES.discard('chat')
 
-# vLLM's --served-model-name. Fixed, so swapping the model never touches the Lambda.
+# Only vLLM checks this. Fixed, so swapping the model never touches the Lambda.
 MODEL_NAME = 'leetcoach'
 
 HEALTH_TIMEOUT = 1
@@ -97,7 +99,17 @@ def _with_first(first, rest, response):
         response.close()
 
 
-def try_stream(mode, system_prompt, messages, max_tokens):
+def _reuse_fields(public_chars, user_id):
+    """Tells the engine what its prefix cache may reuse, and for whom. The first public_chars
+    of the system prompt can be reused for anyone, the rest only for the same user. The ID is
+    scrambled because the engine only has to tell users apart, not know who they are."""
+    fields = {'shared_chars': public_chars}
+    if user_id:
+        fields['user'] = hmac.new(API_KEY.encode(), user_id.encode(), hashlib.sha256).hexdigest()
+    return fields
+
+
+def try_stream(mode, system_prompt, messages, max_tokens, public_chars=0, user_id=None):
     """Text chunks from the cluster, or None if Bedrock should answer instead."""
     if not ENABLED or mode not in MODES or not is_up():
         return None
@@ -110,6 +122,7 @@ def try_stream(mode, system_prompt, messages, max_tokens):
             'messages': [{'role': 'system', 'content': system_prompt}, *messages],
             'max_tokens': max_tokens,
             'stream': True,
+            **_reuse_fields(public_chars, user_id),
         }).encode('utf-8'),
         headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {API_KEY}'},
     )

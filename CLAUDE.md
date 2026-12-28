@@ -192,7 +192,11 @@ interface for code feedback, hints, and DSA guidance.
 - Baselines: Haiku for hint, Sonnet for analyze. Trust the judge only at 45 of 50 agreement with hand labels
 
 ## Finetuning Data (`finetune/`)
-- Order: `splits.py` picks problems, `sandbox/` checks generated code, `mutate.py` plants bugs, `dataset.py` plans cases, filters replies and writes training rows. The model-calling steps (writing solutions and replies) don't exist yet
+- Order: `splits.py` picks problems, `sandbox/` checks generated code, `mutate.py` plants bugs, `dataset.py` plans cases, filters replies and writes training rows. `generate.py` runs the whole chain: `write` (Qwen3.8-27B up), `review` (gpt-oss-120b up), `export` (no model)
+- Every answer in `data/generated/` is keyed by a hash of its question, so rerunning a command resumes it, the pilot carries over to the full set, and editing a prompt re-asks only what it affects
+- **On RunPod use an SSH tunnel, not the proxy URL**: the proxy cuts connections at 100 seconds and hard problems think longer. Keep the laptop awake too: the scripts and sandbox run on it while the GPU bills
+- Slow code that still passes the problem's limits (`passes_limits`, confirmed by the reviewer) gets softer notes: it passes, but a better complexity exists. Replies calling it too slow are dropped. The eval doesn't make this distinction
+- Problems that accept any valid answer are skipped, because comparing two right answers would invent bugs
 - **Never run generated code outside `sandbox.run_jobs`.** `runcode.py` only limits steps, it isolates nothing. The container has no network, no writable disk and sees three files
 - **No Claude output in training data or in filtering it**, including `finetune/results/`. Claude is for baselines and the eval judge only
 - Prompts are frozen in `data/prompt_lock.json`. If hint or analyze prompts change, `assemble()` refuses to run: revert, or run `dataset.py lock` and regenerate everything
@@ -201,6 +205,9 @@ interface for code feedback, hints, and DSA guidance.
 
 ## Inference Cluster (deployed 2026-12-23, GPUs off, not connected to production)
 - **Direction changed 2026-12-27**: LeetCoach will be served by a custom engine (Qwen3-4B, with Qwen3-0.6B for development) instead of vLLM, which stays only as a benchmark reference. The vLLM setup below is what is deployed today. Bedrock remains the fallback
+- The router sends `shared_chars` (from `public_chars()`: rules, problem and official hints, never code) and `user`, an HMAC of the Google ID. The engine reuses the first part for everyone and the rest only for that user. **Anything personal added to a prompt must go below `CODE_MARKER`**
+- `python inference/export_rules.py` writes `engine/rules.json` for the engine's `--pin`. Rerun it after prompt changes. The rules name the language, so each language is a separate cached copy
+- `python inference/local_check.py` runs the real handler against the real engine on this computer, with AWS and Google faked
 - `inference.try_stream()` returns an iterator only once the first token has arrived, otherwise `None`. **`None` always means nothing reached the user**, so Bedrock can answer. After the first token a failure raises and the prompt is refunded, never re-answered
 - Up or down is a cached `/health` probe (15s when up, 30s when down, per Lambda container). Scaling to zero makes the load balancer answer 503, so traffic moves to Bedrock with no flag change
 - `ClusterEnabled` also needs an https `ClusterUrl` and a `ClusterApiKey`. **Once enabled, add all of them to `samconfig.toml`**, or the next bare `sam deploy` resets them to off
@@ -348,11 +355,12 @@ The 14-day window is a choice, not a requirement. The webhook already implements
 - `python backend/tests/test_usage_buckets.py` — 36 cases, two-balance charge/refund
 - `python backend/tests/test_checkout.py` — 34 cases, checkout session + the cross-package price contract
 - `python payments/tests/test_webhook.py` — 42 cases, signature verification, idempotency, refunds
-- `python backend/tests/test_inference_routing.py` — 107 cases, cluster routing, fallback, refunds and prompt layout, against a local fake vLLM server
+- `python backend/tests/test_inference_routing.py` — 117 cases, cluster routing, fallback, refunds, prompt layout and what the engine may reuse, against a local fake vLLM server
 - `python inference/tests/test_load_test.py` — 30 cases, checks the load tester's numbers against a fake vLLM with known timings
 - `python backend/tests/test_exponents.py` — 45 cases, exponent repair and hint reveal rules
 - `python finetune/tests/test_eval.py` — 99 cases, eval cases, scoring rules and the runner against fakes
-- `python finetune/tests/test_dataset.py` — 78 cases, splits, input limits, bug maker, filters and assembly
+- `python finetune/tests/test_dataset.py` — 87 cases, splits, input limits, bug maker, filters and assembly
+- `python finetune/tests/test_generate.py` — 66 cases, the generation chain against a fake model server that misbehaves. Needs Docker running
 - `python finetune/tests/test_sandbox.py` — 24 cases, container isolation and verdicts. Needs Docker running
 - The first three fake DynamoDB and the Lambda runtime; no AWS credentials or network needed
 - **`node --check` silently false-passes on these `.js` files** (returns 0 even on deliberately broken syntax). Copy to `.mjs` first — that catches errors properly. Verified on Node v24.13.0

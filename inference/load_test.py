@@ -58,7 +58,9 @@ class Workload:
     """Turns a request index into a chat request. The same seed gives the same problems
     and modes in the same order, so two runs send comparable traffic."""
 
-    def __init__(self, backend, seed, layout, run_id):
+    def __init__(self, backend, seed, layout, run_id, languages=('Python3',)):
+        # The rules name the language, so each one is a separate prefix to the cache.
+        self.languages = languages
         self.backend, self.seed, self.layout, self.run_id = backend, seed, layout, run_id
         with open(os.path.join(ROOT, 'scripts', 'leetcode_dataset.json'), encoding='utf-8') as f:
             problems = [q for q in json.load(f)['questions'] if q.get('description')]
@@ -80,7 +82,7 @@ class Workload:
             'mode': mode,
             'coachingMode': coaching,
             'hintLevel': rng.randint(1, 3),
-            'language': 'Python3',
+            'language': self.languages[index % len(self.languages)],
             'code': f'# attempt {self.run_id}-{index}\n{self._code(problem)}',
             'problem': {
                 'difficulty': problem.get('difficulty'),
@@ -90,7 +92,9 @@ class Workload:
             'problemContext': {'hints': problem.get('hints') or [], 'constraints': problem.get('constraints') or []},
         }
         system = self._system_prompt(mode, body)
-        return mode, [{'role': 'system', 'content': system}, *self.backend.build_messages(body)]
+        messages = [{'role': 'system', 'content': system}, *self.backend.build_messages(body)]
+        # Every request is a different user, so only the rules and problems can be reused.
+        return mode, messages, {'shared_chars': self.backend.public_chars(system), 'user': f'{self.run_id}-{index}'}
 
     def _system_prompt(self, mode, body):
         system, _ = self.backend.build_prompt_for_mode(mode, body)
@@ -133,7 +137,7 @@ class Client:
             times.append(time.perf_counter() - started)
         return sorted(times)[2]
 
-    def send(self, mode, messages):
+    def send(self, mode, messages, reuse):
         started = time.perf_counter()
         result = {'mode': mode, 'start': started, 'error': None}
         arrivals, usage, finished = [], {}, False
@@ -146,6 +150,7 @@ class Client:
                 'temperature': 0,
                 'stream': True,
                 'stream_options': {'include_usage': True},
+                **reuse,
             }) as response:
                 for raw in response:
                     now = time.perf_counter()

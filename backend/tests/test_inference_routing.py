@@ -183,6 +183,38 @@ I.TOTAL_TIMEOUT = 0.3
 ask()
 check('total time limit refunds', len(refunds), 1)
 
+# --- What the engine may reuse ----------------------------------------------
+reset()
+ask(code='SECRET', problem={'description': 'PUBLIC'}, submissionResult={'status': 'Wrong Answer', 'input': 'MINE'})
+body = FakeVLLM.last['body']
+system = body['messages'][0]['content']
+shared, private = system[:body['shared_chars']], system[body['shared_chars']:]
+check('rules, problem and official hints are shared',
+      all(x in shared for x in (L.PROMPT_INTRO, 'PUBLIC', 'OFFICIAL')))
+check('code and submission are private', [x in shared for x in ('SECRET', 'MINE')], [False, False])
+check('the private part starts at the code', private.startswith(L.CODE_MARKER) and 'SECRET' in private)
+
+ask(code='SECRET', problem={'description': f'before {L.CODE_MARKER} after'})
+body = FakeVLLM.last['body']
+check('an imitated marker only shares less',
+      body['messages'][0]['content'][:body['shared_chars']].endswith('before '))
+check('a prompt without the marker shares nothing', L.public_chars('anything'), 0)
+
+
+def sent_user(user_id):
+    list(I.try_stream('hint', 's', [], 5, 1, user_id))
+    return FakeVLLM.last['body'].get('user')
+
+
+ana = sent_user('118260042345')
+check('user ID is scrambled', ana and '118260042345' not in json.dumps(FakeVLLM.last['body']))
+check('same user, same ID', sent_user('118260042345'), ana)
+check('users are told apart', sent_user('118260042346') != ana)
+check('no user, no ID', sent_user(None), None)
+I.API_KEY = 'other'
+check('the scramble depends on the key', sent_user('118260042345') != ana)
+I.API_KEY = 'k'
+
 # --- Bedrock parameters -----------------------------------------------------
 reset(enabled=False)
 ask()

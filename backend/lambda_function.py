@@ -695,17 +695,27 @@ PROMPT_INTRO = (
 )
 
 
+PROBLEM_MARKER = '\n---\nCurrent problem:\n- Difficulty:'
+CODE_MARKER = "\nUser's current code ("
+
+
+def public_chars(system_prompt):
+    """How much of a prompt the engine may reuse for other users: the rules and the problem,
+    never the code below them. Takes the first marker, so a description or language that
+    imitates it can only make less shareable."""
+    return max(system_prompt.find(CODE_MARKER), 0)
+
+
 def _build_context(body, reference=''):
     """The per-request half of the prompt, ordered most to least stable: the
     problem (shared by everyone on it), then the code, then the last submission."""
     problem = body.get('problem', {})
     return (
-        f"\n---\nCurrent problem:\n"
-        f"- Difficulty: {problem.get('difficulty', 'Unknown')}\n"
+        f"{PROBLEM_MARKER} {problem.get('difficulty', 'Unknown')}\n"
         f"- Tags: {', '.join(problem.get('tags', []))}\n"
         f"- Description: {restore_description(problem.get('description', ''))}\n"
         f"{reference}"
-        f"\nUser's current code ({body.get('language', 'Python')}):\n"
+        f"{CODE_MARKER}{body.get('language', 'Python')}):\n"
         f"```\n{body.get('code', '')}\n```\n"
         f"{format_submission_result(body.get('submissionResult'))}"
     )
@@ -1312,7 +1322,8 @@ def handler(event, context):
                 # None means nothing has reached the user yet, so Bedrock can take over.
                 cluster_chunks = (
                     None if wants_diagram
-                    else inference.try_stream(mode, system_prompt, messages, max_tokens)
+                    else inference.try_stream(mode, system_prompt, messages, max_tokens,
+                                              public_chars(system_prompt), user_id)
                 )
                 if cluster_chunks is not None:
                     _stream_to_runtime(context.aws_request_id, cluster_chunks)

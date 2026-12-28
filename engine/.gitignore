@@ -4,3 +4,4 @@ __pycache__/
 *.safetensors
 results/
 .env
+rules.json

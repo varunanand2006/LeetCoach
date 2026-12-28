@@ -120,7 +120,7 @@ rules = lt.Workload(backend, 1, 'rules-first', 'r')
 code_first = lt.Workload(backend, 1, 'code-first', 'r')
 same_text = code_starts = rules_start = same_problem = True
 for i in range(150):
-    (mode_a, a), (mode_b, b) = rules.messages(i), code_first.messages(i)
+    (mode_a, a, _), (mode_b, b, _) = rules.messages(i), code_first.messages(i)
     a_system, b_system = a[0]['content'], b[0]['content']
     same_problem &= mode_a == mode_b and a[1:] == b[1:]
     same_text &= sorted(a_system) == sorted(b_system)

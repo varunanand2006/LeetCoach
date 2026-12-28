@@ -19,23 +19,22 @@ from engine.tokenizer import Tokenizer
 from engine.weights import download, load_model
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROBLEM, CODE = "\n---\nCurrent problem:\n", "\nUser's current code"
+LANGUAGES = ("Python3", "Java", "C++", "JavaScript")
 CACHE_TOKENS = 80_000  # what fits beside Qwen3-4B on a 24 GB GPU
 
 
-def load_traffic(tokenizer, count):
+def load_traffic(tokenizer, count, languages):
     """[(token IDs, how many are the rules, how many are public)]"""
     sys.path.insert(0, os.path.join(REPO, "inference"))
     import load_test
     backend, _ = load_test.load_backend()
-    workload = load_test.Workload(backend, 1, "rules-first", "bench")
+    workload = load_test.Workload(backend, 1, "rules-first", "bench", languages)
     traffic = []
     for i in range(count):
         messages = workload.messages(i)[1]
         system = messages[0]["content"]
-        # The first match, so text that imitates the marker can only shrink what is shared.
-        ids, rules = tokenizer.encode_shared(messages, system.index(PROBLEM))
-        _, public = tokenizer.encode_shared(messages, system.index(CODE))
+        ids, rules = tokenizer.encode_shared(messages, system.index(backend.PROBLEM_MARKER))
+        _, public = tokenizer.encode_shared(messages, backend.public_chars(system))
         traffic.append((ids, rules, public))
     return traffic
 
@@ -67,7 +66,8 @@ def hit_rate(folder, traffic):
 
 def main():
     folder = download()
-    traffic = load_traffic(Tokenizer(folder), 500)
+    tokenizer = Tokenizer(folder)
+    traffic = load_traffic(tokenizer, 500, LANGUAGES)
     lengths = [len(ids) for ids, _, _ in traffic]
     print(f"{len(traffic)} requests, all from different users, {statistics.mean(lengths):.0f} prompt tokens on average")
     rate, pinned = hit_rate(folder, traffic)

@@ -57,14 +57,15 @@ read once. Prefix caching addresses that.
 
 **Prefix caching**, on LeetCoach's own prompts, from `benchmarks/prefix_cache.py`:
 
-- 66% of prompt tokens are reused, over 500 requests from 500 different users with the rules
-  pinned. The pinned rules take 3% of the cache planned for the GPU.
+- 63% of prompt tokens are reused, over 500 requests from 500 different users in four languages,
+  with the rules pinned. The pinned rules take 12% of the cache planned for the GPU. The rules name
+  the language, so each language needs its own copy.
 - Time to first token, one request at a time over 12 requests:
 
 | Prefix cache | Median | Slowest |
 |---|---|---|
-| Off | 3.62 s | 5.53 s |
-| On | 1.78 s | 2.83 s |
+| Off | 5.87 s | 7.07 s |
+| On | 3.10 s | 3.48 s |
 
 The requests are synthetic, drawn from 200 problems. More users on the same problem would
 raise the reuse, and longer code would lower it.
@@ -121,6 +122,7 @@ Chat tags such as `<|im_start|>` inside a message are read as plain text. Otherw
 could imitate a message from LeetCoach.
 
 `--pin rules.json` takes a JSON list of system prompt beginnings to keep cached.
+`python inference/export_rules.py`, run from the repo root, writes LeetCoach's.
 
 ## Roadmap
 
@@ -128,9 +130,9 @@ could imitate a message from LeetCoach.
 2. ~~KV cache, block pool and continuous batching~~ (done)
 3. ~~Prefix cache, with the rules and modes pinned~~ (done)
 4. ~~Streaming server~~ (done)
-5. **Connect LeetCoach, with Bedrock as the fallback** (next)
+5. ~~Connect LeetCoach, with Bedrock as the fallback~~ (works locally, switched off in production)
 6. Scheduler that favors requests with the least uncached text, with a waiting limit
-7. Benchmarks for each feature, with vLLM as a reference
+7. **Run on the GPU** (next), then benchmark each feature with vLLM as a reference
 
 Later: early prefill when the side panel opens, and fine-tuning.
 
