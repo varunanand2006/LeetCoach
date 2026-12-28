@@ -1,0 +1,36 @@
+[project]
+name = "leetcoach-engine"
+version = "0.1.0"
+description = "An LLM inference engine for LeetCoach, built around shared prompt text"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "torch>=2.10",
+    "safetensors",
+    "tokenizers",
+    "huggingface-hub",
+    # Uses the operating system's certificates, for machines that intercept TLS.
+    "truststore",
+    "fastapi>=0.169.1",
+    "uvicorn>=0.58.0",
+    "prometheus-client>=0.27.0",
+]
+
+# transformers is the answer key for the tests. The engine itself must never import it.
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest",
+    "transformers>=5",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["real: runs the real Qwen3-0.6B, enabled with --real"]

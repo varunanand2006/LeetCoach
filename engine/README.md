@@ -1,0 +1,137 @@
+# LeetCoach Engine
+
+An LLM inference engine written from scratch in PyTorch to serve
+[LeetCoach](../README.md). Most of a LeetCoach prompt is text
+that other requests share, and the engine is built around reusing that work.
+
+**Status:** a streaming server that runs many requests together and reuses common prompt
+text. Tested locally with the 0.6B model, not yet on a GPU.
+
+## Setup
+
+Run everything from this `engine/` folder.
+
+```
+uv sync
+uv run pytest
+```
+
+```
+uv run pytest --real                                # also checks the real Qwen3-0.6B
+uv run python -m engine "What is a hash map?"       # ask it something
+uv run python -m engine.server                      # serve it at http://127.0.0.1:8000
+```
+
+## Layout
+
+| File | What it does |
+|---|---|
+| `engine/model.py` | Qwen3's forward pass |
+| `engine/engine.py` | The loop: runs every active request one token at a time |
+| `engine/scheduler.py` | Decides who runs, who waits, and who holds which memory |
+| `engine/cache.py` | The KV cache, split into 16-token blocks that requests can share |
+| `engine/sampling.py` | Picks each next token, using temperature and top-p |
+| `engine/worker.py` | Runs the engine on its own thread and passes tokens to the server |
+| `engine/server.py` | The HTTP API: streaming, API key, limits and metrics |
+| `engine/generate.py` | One reply at a time, with an uncached reference version |
+| `engine/weights.py`, `config.py`, `tokenizer.py` | Loading the model and formatting chats |
+| `tests/` | Compares every layer with Hugging Face's Qwen3, and cached output with uncached |
+| `benchmarks/` | Measures what each feature saves |
+
+`transformers` is only the tests' answer key. The engine never imports it.
+
+## Results
+
+Qwen3-0.6B in float32 on a laptop CPU (Core Ultra 7 155U). The laptop's speed drifts
+between runs, so treat these as rough. GPU results will replace them.
+
+**KV cache**, time per new token over two runs of `benchmarks/kv_cache.py`:
+
+| Prompt | No cache | With KV cache | Speedup |
+|---|---|---|---|
+| 100 tokens | 404-661 ms | 82-90 ms | 5-7x |
+| 650 tokens, an average LeetCoach prompt | 3.7-4.5 s | 104-152 ms | 24-43x |
+
+The first token takes about as long either way, because the whole prompt still has to be
+read once. Prefix caching addresses that.
+
+**Prefix caching**, on LeetCoach's own prompts, from `benchmarks/prefix_cache.py`:
+
+- 66% of prompt tokens are reused, over 500 requests from 500 different users with the rules
+  pinned. The pinned rules take 3% of the cache planned for the GPU.
+- Time to first token, one request at a time over 12 requests:
+
+| Prefix cache | Median | Slowest |
+|---|---|---|
+| Off | 3.62 s | 5.53 s |
+| On | 1.78 s | 2.83 s |
+
+The requests are synthetic, drawn from 200 problems. More users on the same problem would
+raise the reuse, and longer code would lower it.
+
+**Continuous batching**, eight requests arriving together, median of three rounds of
+`benchmarks/batching.py`:
+
+| Batch limit | Tokens per second | First token, median | First token, slowest |
+|---|---|---|---|
+| 1 (no batching) | 8.8 | 10.6 s | 19.8 s |
+| 4 | 17.4 | 5.2 s | 8.0 s |
+| 8 | 20.8 | 5.1 s | 5.1 s |
+
+## How a step works
+
+1. **Grow:** give each running request memory for its next token. If the pool is empty, pause
+   the newest request, free its blocks, and recompute it later.
+2. **Decode:** one forward pass produces one token for every running request.
+3. **Admit:** start waiting requests, first come first served, while memory and the batch have room.
+4. **Prefill:** read the part of each new prompt that isn't cached, which also produces its first token.
+
+## Who can reuse what
+
+Every full block has a key made from its tokens and the key before it, so a match means the
+whole text up to that point is identical.
+
+- **Public text** (the first `shared_length` tokens: rules and problem) can be reused by anyone.
+- **Everything after it** (the user's code and the reply) can only be reused by the same `owner`.
+  Reuse makes a reply start sooner, so sharing code would let one user test whether someone
+  else had written something.
+- **Pinned text** (the rules) is computed at startup and never evicted. The rest is evicted least
+  recently used first, starting from the end of a sequence.
+
+Requests share nothing unless they say what is public.
+
+## Server
+
+`POST /v1/chat/completions` follows OpenAI's format, so anything written for vLLM can call it.
+It needs the key in `ENGINE_API_KEY`. `/health` and `/metrics` don't. Two fields control reuse:
+
+- `shared_chars` (our addition): how many characters of the first message are public.
+- `user`: whose prompt it is. Only they can reuse the rest.
+
+How it behaves when something goes wrong:
+
+- **Before the first token**, every failure is an HTTP error: 429 when too many requests are
+  waiting, 503 after a crash. LeetCoach can then safely ask Bedrock instead.
+- **After the first token**, the stream ends with an error and no `[DONE]`, so a broken reply
+  can't pass for a finished one.
+- **If the user leaves**, the request is cancelled and its memory freed.
+- **After a crash**, `/health` answers 503 so the container gets replaced.
+
+Chat tags such as `<|im_start|>` inside a message are read as plain text. Otherwise a user's code
+could imitate a message from LeetCoach.
+
+`--pin rules.json` takes a JSON list of system prompt beginnings to keep cached.
+
+## Roadmap
+
+1. ~~One request, running correctly~~ (done)
+2. ~~KV cache, block pool and continuous batching~~ (done)
+3. ~~Prefix cache, with the rules and modes pinned~~ (done)
+4. ~~Streaming server~~ (done)
+5. **Connect LeetCoach, with Bedrock as the fallback** (next)
+6. Scheduler that favors requests with the least uncached text, with a waiting limit
+7. Benchmarks for each feature, with vLLM as a reference
+
+Later: early prefill when the side panel opens, and fine-tuning.
+
+Every step keeps the earlier tests passing. A faster engine that gives different answers is a bug.
