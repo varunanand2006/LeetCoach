@@ -207,14 +207,16 @@ interface for code feedback, hints, and DSA guidance.
 - **Direction changed 2026-12-27**: LeetCoach will be served by a custom engine (Qwen3-4B, with Qwen3-0.6B for development) instead of vLLM, which stays only as a benchmark reference. The vLLM setup below is what is deployed today. Bedrock remains the fallback
 - The router sends `shared_chars` (from `public_chars()`: rules, problem and official hints, never code) and `user`, an HMAC of the Google ID. The engine reuses the first part for everyone and the rest only for that user. **Anything personal added to a prompt must go below `CODE_MARKER`**
 - `python inference/export_rules.py` writes `engine/rules.json` for the engine's `--pin`. Rerun it after prompt changes. The rules name the language, so each language is a separate cached copy
-- `python inference/local_check.py` runs the real handler against the real engine on this computer, with AWS and Google faked
+- `python inference/local_check.py` runs the real handler against the real engine on this computer, with AWS and Google faked. `--image leetcoach-engine` tests the container instead
+- The engine's image is built in AWS by the stack's CodeBuild project, from the `EngineGitRef` branch on GitHub, so **push before building**. `engine/Dockerfile.dockerignore` is an allowlist, because the repo root holds secrets
+- `engine/pyproject.toml` pins torch 2.14.1 (CUDA 13.0) for driver 580. 2.15 and later need CUDA 13.2
 - `inference.try_stream()` returns an iterator only once the first token has arrived, otherwise `None`. **`None` always means nothing reached the user**, so Bedrock can answer. After the first token a failure raises and the prompt is refunded, never re-answered
 - Up or down is a cached `/health` probe (15s when up, 30s when down, per Lambda container). Scaling to zero makes the load balancer answer 503, so traffic moves to Bedrock with no flag change
 - `ClusterEnabled` also needs an https `ClusterUrl` and a `ClusterApiKey`. **Once enabled, add all of them to `samconfig.toml`**, or the next bare `sam deploy` resets them to off
 - Only `hint,dsa,feedback` go there (`ClusterModes`). Diagrams never do, and `chat` can't: it needs the `get_solution` tool loop
 - Time limits must fit inside the Lambda's 60s `Timeout`: 1s health, 8s silence, 40s total. Being killed skips the refund
-- Path: Lambda → CloudFront → private ALB → GPU instances on port 8000. CloudFront gives HTTPS without a domain and lets the Lambda stay outside the VPC, so no NAT gateway
-- **Turn GPUs on and off with the `GpuGroup` Auto Scaling group's desired capacity (0, 1 or 2).** Quota is 8 vCPUs, which is exactly two `g6.xlarge`. The ECS service is `DAEMON`, so each instance gets one vLLM. Startup took 7 minutes. A scheduled action sets it back to 0 at 2 AM Pacific
+- Path: Lambda → CloudFront → private ALB → GPU instances on port 8000, running our engine (`Runtime=engine`) or vLLM as a benchmark reference (`Runtime=vllm`). CloudFront gives HTTPS without a domain and lets the Lambda stay outside the VPC, so no NAT gateway
+- **Turn GPUs on and off with the `GpuGroup` Auto Scaling group's desired capacity (0, 1 or 2).** Quota is 8 vCPUs, which is exactly two `g6.xlarge`. The ECS service is `DAEMON`, so each instance gets one container. Startup took 7 minutes. A scheduled action sets it back to 0 at 2 AM Pacific
 - vLLM is pinned to v0.34.0: v0.35.0 needs CUDA 13.2, and the ECS GPU image's driver 580 only provides 13.0. Check the image's `NVIDIA_REQUIRE_CUDA` before upgrading
 - vLLM's API key only protects `/v1`, so the load balancer answers 404 to everything except `/health` and `/v1/*`. Don't open that up: `/invocations` runs the model without a key
 - The key is generated into Secrets Manager (`ApiKeySecretArn` output) and becomes the `ClusterApiKey` parameter
@@ -368,7 +370,7 @@ The 14-day window is a choice, not a requirement. The webhook already implements
 ## Development Commands
 - Deploy backend: `sam build --use-container && sam deploy`
 - Validate templates: `sam validate --lint` and `sam validate --lint -t inference/template.yaml`
-- Deploy the cluster network: `aws cloudformation deploy --template-file inference/template.yaml --stack-name leetcoach-inference --capabilities CAPABILITY_IAM --region us-east-1 --no-verify-ssl` (not `sam deploy`: `samconfig.toml` targets the production stack)
+- Deploy the cluster network: `aws cloudformation deploy --template-file inference/template.yaml --stack-name leetcoach-inference --capabilities CAPABILITY_IAM --region us-east-1 --no-verify-ssl` (not `sam deploy`: `samconfig.toml` targets the production stack). **An update keeps old parameter values even if a template default changed**, so pass changes with `--parameter-overrides`
 - Load test the cluster (a GPU must be running): `python inference/load_test.py --label baseline-1gpu --insecure`
 - Load extension: chrome://extensions → Developer Mode → Load Unpacked → `extension/`
 - After Lambda changes: `sam build --use-container && sam deploy`

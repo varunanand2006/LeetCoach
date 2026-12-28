@@ -2,9 +2,10 @@
 
     python inference/local_check.py
 
-Needs engine/ set up with `uv sync`. AWS and Google are stand-ins, so nothing is deployed,
+Needs engine/ set up with `uv sync`, or `--image NAME` to test a built container instead. AWS and Google are stand-ins, so nothing is deployed,
 charged or sent anywhere.
 """
+import argparse
 import io
 import json
 import os
@@ -49,6 +50,20 @@ def metric(name):
     return sum(float(v) for v in re.findall(rf'^{name}(?:{{.*}})? (\S+)$', text, re.M))
 
 
+def start_container(image):
+    subprocess.run(['docker', 'run', '--rm', '-d', '--name', 'leetcoach-local-check', '-p', f'127.0.0.1:{PORT}:8000',
+                    '-e', f'ENGINE_API_KEY={KEY}', '-v', 'leetcoach-models:/models', image], check=True)
+    while True:
+        try:
+            urllib.request.urlopen(f'{URL}/health', timeout=1)
+            return lambda: subprocess.run(['docker', 'stop', '-t', '20', 'leetcoach-local-check'], check=True)
+        except OSError:
+            alive = subprocess.run(['docker', 'inspect', 'leetcoach-local-check'], capture_output=True)
+            if alive.returncode:
+                raise SystemExit('the container stopped before it was ready')
+            time.sleep(1)
+
+
 def start_engine():
     folder = ('Scripts', 'python.exe') if os.name == 'nt' else ('bin', 'python')
     command = [os.path.join(ENGINE, '.venv', *folder), '-m', 'engine.server', '--port', str(PORT), '--pin', RULES]
@@ -56,7 +71,7 @@ def start_engine():
     while True:
         try:
             urllib.request.urlopen(f'{URL}/health', timeout=1)
-            return process
+            return lambda: (process.terminate(), process.wait())
         except OSError:
             if process.poll() is not None:
                 raise SystemExit('the engine failed to start')
@@ -110,13 +125,16 @@ def ask(backend, user, mode='hint', code=CODE, language='Python3', **extra):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--image', help='test this Docker image instead of the code in engine/')
+    args = parser.parse_args()
     backend, inference = load_test.load_backend()
     os.makedirs(os.path.dirname(RULES), exist_ok=True)
     with open(RULES, 'w', encoding='utf-8') as f:
         # Only what the requests below use, to start faster.
         json.dump(export_rules.rules(backend, ['Python3', 'Java'], [('hint', 'practice', 1)]), f)
     started = time.perf_counter()
-    process = start_engine()
+    stop_engine = start_container(args.image) if args.image else start_engine()
     print(f'engine ready in {time.perf_counter() - started:.0f}s\n')
     try:
         connect(backend, inference)
@@ -154,8 +172,7 @@ def main():
         inference.ENABLED = True
         inference._health.update(up=True, until=time.monotonic() + 60)
     finally:
-        process.terminate()
-        process.wait()
+        stop_engine()
     # The router still believes the engine is up, like in the seconds after a real crash.
     reply, seconds = ask(backend, 'ana')
     check(f'engine gone, Bedrock answers instead ({seconds:.1f}s)', reply == 'BEDROCK')

@@ -14,7 +14,10 @@ truststore.inject_into_ssl()
 
 DEV_MODEL = "Qwen/Qwen3-0.6B"
 # Pinned so that test results and benchmarks can't change underneath us.
-REVISIONS = {DEV_MODEL: "c1899de289a04d12100db370d81485cdf75e47ca"}
+REVISIONS = {
+    DEV_MODEL: "c1899de289a04d12100db370d81485cdf75e47ca",
+    "Qwen/Qwen3-4B": "1cfa9a7208912126459214e8b04321603b3df60c",
+}
 
 
 def download(name=DEV_MODEL):

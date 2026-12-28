@@ -226,6 +226,7 @@ def main():
     parser.add_argument("--cache-tokens", type=int, default=16_000, help="size of the KV cache")
     parser.add_argument("--max-batch", type=int, default=16, help="requests generating at once")
     parser.add_argument("--max-waiting", type=int, default=32, help="requests queued before refusing more")
+    parser.add_argument("--no-prefix-cache", action="store_true", help="recompute every prompt, for benchmarks")
     parser.add_argument("--pin", help="JSON list of system prompt beginnings to keep cached forever")
     args = parser.parse_args()
     key = os.environ.get("ENGINE_API_KEY", "")
@@ -238,8 +239,8 @@ def main():
     folder = download(args.model)
     tokenizer = Tokenizer(folder)
     model = load_model(folder, getattr(torch, args.dtype), args.device)
-    engine = Engine(model, args.cache_tokens, max_batch=args.max_batch)
-    if args.pin:
+    engine = Engine(model, args.cache_tokens, max_batch=args.max_batch, prefix_cache=not args.no_prefix_cache)
+    if args.pin and not args.no_prefix_cache:
         with open(args.pin, encoding="utf-8") as f:
             for text in json.load(f):
                 ids, shared = tokenizer.encode_shared([{"role": "system", "content": text}], len(text))

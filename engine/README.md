@@ -124,6 +124,33 @@ could imitate a message from LeetCoach.
 `--pin rules.json` takes a JSON list of system prompt beginnings to keep cached.
 `python inference/export_rules.py`, run from the repo root, writes LeetCoach's.
 
+## Running on AWS
+
+`inference/template.yaml` is a separate stack: a private load balancer, up to two GPU machines,
+and a CodeBuild project that builds `engine/Dockerfile` from GitHub. It starts with no GPUs.
+
+```
+aws cloudformation deploy --template-file inference/template.yaml --stack-name leetcoach-inference --capabilities CAPABILITY_IAM
+aws codebuild start-build --project-name <EngineBuildName output>
+aws autoscaling set-desired-capacity --auto-scaling-group-name <GpuGroupName output> --desired-capacity 1
+```
+
+A GPU costs about $0.85 an hour until the desired capacity is back at 0.
+
+Updating a stack keeps its old parameter values, even when a default in the template changes.
+Pass anything that should change with `--parameter-overrides`.
+
+- `Runtime=vllm` runs vLLM with the same model on the same GPU, as the benchmark reference.
+- `PrefixCaching=false` turns prefix caching off for either one.
+- PyTorch is pinned to a CUDA 13.0 build, because that's what the GPU machine's driver provides.
+
+To try the container without a GPU, from the repo root:
+
+```
+docker build -f engine/Dockerfile -t leetcoach-engine .
+python inference/local_check.py --image leetcoach-engine
+```
+
 ## Roadmap
 
 1. ~~One request, running correctly~~ (done)

@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "An LLM inference engine for LeetCoach, built around shared prompt text"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "torch>=2.10",
+    # The AWS GPU machine's driver (580) provides CUDA 13.0, and 2.15 dropped support for it.
+    "torch==2.14.1",
     "safetensors",
     "tokenizers",
     "huggingface-hub",
@@ -26,6 +27,14 @@ dev = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["engine"]

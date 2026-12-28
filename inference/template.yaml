@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: "LeetCoach inference cluster. Temporary and separate from the leetcoach stack, so deleting it only sends traffic back to Bedrock."
 
-# Lambda -> CloudFront (HTTPS) -> private load balancer -> vLLM on GPU instances.
+# Lambda -> CloudFront (HTTPS) -> private load balancer -> our engine on GPU instances.
 #
 # CloudFront is here for its free HTTPS hostname and its private route into the VPC.
 # The Lambda can then stay outside the VPC, where it still reaches Google and Stripe
@@ -9,7 +9,7 @@ Description: "LeetCoach inference cluster. Temporary and separate from the leetc
 #
 # Starts with zero GPUs. While there are none, the load balancer answers 503 and the
 # Lambda uses Bedrock. Turn GPUs on and off by setting GpuGroup's desired capacity to
-# 0, 1 or 2; each one is a full vLLM replica. They bill ~$0.85/hour each while running.
+# 0, 1 or 2; each one runs its own copy of the model. They bill ~$0.85/hour each while running.
 # The load balancer bills hourly even when idle (~$16/month), so delete this stack
 # whenever it isn't being used.
 
@@ -21,17 +21,30 @@ Parameters:
   GpuImageId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/gpu/recommended/image_id
+  Runtime:
+    Type: String
+    Default: engine
+    AllowedValues: [engine, vllm]
+    Description: "What the GPUs run: our engine, or vLLM as the benchmark reference"
+  EngineImageTag:
+    Type: String
+    Default: latest
+    Description: "Each build is also tagged with its git commit. Set one here to pin it."
+  EngineGitRef:
+    Type: String
+    Default: inference-router
+    Description: "Branch that EngineBuild builds. It has to be pushed to GitHub first."
   VllmImage:
     Type: String
     Default: vllm/vllm-openai:v0.34.0-x86_64
     Description: "v0.35.0 needs CUDA 13.2. The GPU machine image has NVIDIA driver 580, which only provides 13.0."
   ModelId:
     Type: String
-    Default: Qwen/Qwen2.5-Coder-7B-Instruct
+    Default: Qwen/Qwen3-4B
   ModelRevision:
     Type: String
-    Default: c03e6d358207e414f1eca0bb1891e29f1db0e242
-    Description: "Pinned Hugging Face commit, so benchmark runs stay comparable"
+    Default: 1cfa9a7208912126459214e8b04321603b3df60c
+    Description: "Pinned Hugging Face commit, for vLLM. The engine pins the same one in engine/weights.py."
   PrefixCaching:
     Type: String
     Default: "true"
@@ -40,6 +53,7 @@ Parameters:
 
 Conditions:
   PrefixCachingOn: !Equals [!Ref PrefixCaching, "true"]
+  UseVllm: !Equals [!Ref Runtime, vllm]
 
 Resources:
 
@@ -185,7 +199,7 @@ Resources:
       SecurityGroups:
         - !Ref LoadBalancerSecurityGroup
 
-  # ECS registers each vLLM task here.
+  # ECS registers each running container here.
   TargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
@@ -234,13 +248,13 @@ Resources:
           TargetGroupArn: !Ref TargetGroup
 
   # ---------------------------------------------------------------------------
-  # GPUs and vLLM
+  # GPUs and the containers they run
   # ---------------------------------------------------------------------------
 
   ApiKeySecret:
     Type: AWS::SecretsManager::Secret
     Properties:
-      Description: vLLM API key. Also the ClusterApiKey parameter for the leetcoach stack.
+      Description: API key for the engine. Also the ClusterApiKey parameter for the leetcoach stack.
       GenerateSecretString:
         PasswordLength: 48
         ExcludePunctuation: true
@@ -292,6 +306,104 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref ApiKeySecret
+        - PolicyName: PullEngineImage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !GetAtt EngineRepository.Arn
+
+  # ---------------------------------------------------------------------------
+  # Building the engine's image. Done in AWS, because uploading gigabytes of PyTorch from
+  # a home connection is slow. Start one with:
+  #   aws codebuild start-build --project-name <EngineBuildName output>
+  # ---------------------------------------------------------------------------
+
+  EngineRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        # Storage costs $0.10 per GB a month.
+        LifecyclePolicyText: |
+          {"rules": [{"rulePriority": 1, "description": "Keep the last two builds",
+            "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 2},
+            "action": {"type": "expire"}}]}
+
+  EngineBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PushEngineImage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt EngineRepository.Arn
+
+  EngineBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      ServiceRole: !GetAtt EngineBuildRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        # Docker needs this to run inside CodeBuild.
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: GIT_REF
+            Value: !Ref EngineGitRef
+          - Name: REGISTRY
+            Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'
+          - Name: IMAGE
+            Value: !GetAtt EngineRepository.RepositoryUri
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref LogGroup
+          StreamName: build
+      Source:
+        # The repo is public, so a plain clone avoids linking AWS to a GitHub account.
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - git clone --depth 1 --branch "$GIT_REF" https://github.com/varunanand2006/LeetCoach.git repo
+                - cd repo
+                - COMMIT=$(git rev-parse --short=12 HEAD)
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+                - DOCKER_BUILDKIT=1 BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker build -f engine/Dockerfile -t "$IMAGE:latest" -t "$IMAGE:$COMMIT" .
+                - docker push --all-tags "$IMAGE"
 
   Cluster:
     Type: AWS::ECS::Cluster
@@ -360,8 +472,56 @@ Resources:
       Recurrence: '0 2 * * *'
       TimeZone: America/Los_Angeles
 
-  TaskDefinition:
+  EngineTaskDefinition:
     Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-engine'
+      RequiresCompatibilities: [EC2]
+      NetworkMode: bridge
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      Volumes:
+        - Name: models
+          Host:
+            SourcePath: /opt/models
+      ContainerDefinitions:
+        - Name: server
+          Image: !Sub '${EngineRepository.RepositoryUri}:${EngineImageTag}'
+          MemoryReservation: 8192
+          # The server gives replies in progress up to 60 seconds to finish.
+          StopTimeout: 70
+          ResourceRequirements:
+            - Type: GPU
+              Value: '1'
+          PortMappings:
+            - ContainerPort: 8000
+              HostPort: 8000
+          MountPoints:
+            - SourceVolume: models
+              ContainerPath: /models
+          Secrets:
+            - Name: ENGINE_API_KEY
+              ValueFrom: !Ref ApiKeySecret
+          Command:
+            - --model
+            - !Ref ModelId
+            # Without this, a missing GPU would quietly run the model on the CPU.
+            - --device
+            - cuda
+            # 9.4 GB of the GPU's 24, beside 8.2 GB of weights. A cautious start: raise it once
+            # the first run shows how much memory is really left.
+            - --cache-tokens
+            - '64000'
+            - !If [PrefixCachingOn, !Ref AWS::NoValue, --no-prefix-cache]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: engine
+
+  VllmTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: UseVllm
     Properties:
       Family: !Sub '${AWS::StackName}-vllm'
       RequiresCompatibilities: [EC2]
@@ -372,7 +532,7 @@ Resources:
           Host:
             SourcePath: /opt/models
       ContainerDefinitions:
-        - Name: vllm
+        - Name: server
           Image: !Ref VllmImage
           MemoryReservation: 8192
           ResourceRequirements:
@@ -402,6 +562,9 @@ Resources:
             - '16384'
             - --gpu-memory-utilization
             - '0.9'
+            # The engine turns Qwen3's reasoning off too.
+            - --default-chat-template-kwargs
+            - '{"enable_thinking": false}'
             # Reports cached tokens per reply, which the caching experiment needs.
             - --enable-prompt-tokens-details
             - !If [PrefixCachingOn, --enable-prefix-caching, --no-enable-prefix-caching]
@@ -412,13 +575,13 @@ Resources:
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: vllm
 
-  # DAEMON runs exactly one vLLM per instance, so GpuGroup's capacity is the only dial.
+  # DAEMON runs exactly one container per instance, so GpuGroup's capacity is the only dial.
   Service:
     Type: AWS::ECS::Service
     DependsOn: AllowedPaths
     Properties:
       Cluster: !Ref Cluster
-      TaskDefinition: !Ref TaskDefinition
+      TaskDefinition: !If [UseVllm, !Ref VllmTaskDefinition, !Ref EngineTaskDefinition]
       LaunchType: EC2
       SchedulingStrategy: DAEMON
       # Loading the model takes minutes. Without this, ECS would kill it as unhealthy.
@@ -428,7 +591,7 @@ Resources:
         MinimumHealthyPercent: 0
         MaximumPercent: 100
       LoadBalancers:
-        - ContainerName: vllm
+        - ContainerName: server
           ContainerPort: 8000
           TargetGroupArn: !Ref TargetGroup
 
@@ -469,9 +632,9 @@ Resources:
           AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
           # Compression can buffer a token stream.
           Compress: false
-          # Managed-CachingDisabled. This is HTTP caching, unrelated to vLLM's prefix cache.
+          # Managed-CachingDisabled. This is HTTP caching, unrelated to the engine's prefix cache.
           CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-          # Managed-AllViewerExceptHostHeader. Forwards Authorization, which vLLM checks.
+          # Managed-AllViewerExceptHostHeader. Forwards Authorization, which the engine checks.
           OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
         # CloudFront caches errors for 10s by default, which would hide a recovered cluster.
         CustomErrorResponses:
@@ -492,6 +655,9 @@ Outputs:
   ApiKeySecretArn:
     Description: "Holds the ClusterApiKey parameter for the leetcoach stack"
     Value: !Ref ApiKeySecret
+  EngineBuildName:
+    Description: "CodeBuild project that builds and stores the engine's image"
+    Value: !Ref EngineBuild
   LogGroupName:
     Value: !Ref LogGroup
   EcsClusterName:

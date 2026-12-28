@@ -1,0 +1,9 @@
+# Only these reach the build. The repo root also holds secrets such as samconfig.toml.
+*
+!backend/*.py
+!inference/export_rules.py
+!inference/load_test.py
+!engine/pyproject.toml
+!engine/uv.lock
+!engine/.python-version
+!engine/engine/*.py
